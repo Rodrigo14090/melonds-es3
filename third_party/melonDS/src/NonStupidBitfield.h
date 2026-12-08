@@ -200,6 +200,9 @@ struct NonStupidBitField
 
     void SetRange(u32 startBit, u32 bitsCount)
     {
+        if (bitsCount == 0)
+            return;
+
         u32 startEntry = startBit >> 6;
         u64 entriesCount = (((startBit + bitsCount + 0x3F) & ~0x3F) >> 6) - startEntry;
 
@@ -221,6 +224,9 @@ struct NonStupidBitField
 
     bool CheckRange(u32 startBit, u32 bitsCount)
     {
+        if (bitsCount == 0)
+            return false;
+
         u32 startEntry = startBit >> 6;
         u64 entriesCount = (((startBit + bitsCount + 0x3F) & ~0x3F) >> 6) - startEntry;
         u64 res = 0;

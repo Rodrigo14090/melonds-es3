@@ -627,7 +627,7 @@ void GLRenderer2D::UpdateAndRender(int line)
         // (would require parsing the tilemap)
         for (int r = 0; r < 4; r+=2)
         {
-            if (rangeinfo[r] == 0xFFFFFFFF)
+            if (rangeinfo[r] == 0xFFFFFFFF || rangeinfo[r+1] == 0)
                 continue;
 
             bool dirty = false;
@@ -649,7 +649,7 @@ void GLRenderer2D::UpdateAndRender(int line)
         if ((cfg.Type == 1 || cfg.Type == 3) && (cfg.PalOffset > 0))
         {
             u32 pal = cfg.PalOffset - 1;
-            if (bgExtPalDirty.CheckRange(pal, pal + 16))
+            if (bgExtPalDirty.CheckRange(pal, 16))
                 layer_pre_dirty |= (1 << layer);
         }
         else if (cfg.Type <= 4)
