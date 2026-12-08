@@ -9,6 +9,31 @@ New features will increment the minor version.
 Breaking changes (**except for savestates**) will increment the major version;
 a design goal is to avoid a 2.x release for as long as possible.
 
+## [1.4.0-es3.1] - 2026-12-08
+
+### Added
+
+- Bit-exact OpenGL ES 3.2 Compute renderer optimizations in `third_party/melonDS` (`MAE = 0.000000`, 0 differing pixels):
+  - Switched compute `TileSize` to `16` for `ScaleFactor 2..8` (`MaxWorkTiles = TilesPerLine * TileLines * 24` when `TileSize >= 16`).
+  - Replaced iterative `Div64_32_32` + `startTable[256]` in all 16 `Rasterise` compute shaders with exact float + 1-step `umulExtended` `CalcYFactorX()`.
+  - Skipped dead `AttrTiles` writes/reads when `(DispCnt & 0x30U) == 0U` and dead 2nd-layer `FinalTileMemory` writes/reads when anti-aliasing is disabled.
+  - Added SSBO/UBO buffer orphaning (`glBufferData(..., nullptr, GL_STREAM_DRAW)`) before `glBufferSubData` on `YSpanSetupMemory`, `RenderPolygonMemory`, and `MetaUniformMemory`.
+  - Delivered **+32.8% FPS** in *Mario Kart DS* Compute `3x` (`91.1 → 121.0 FPS`), **+43.8% FPS** at `4x` (`65.0 → 93.5 FPS`), and cut *Pokémon HeartGold* `4x` frame drops from `25.6% → 0.4%` on ARM Mali-G610.
+- Precompiled Linux `aarch64` Release binaries targeting Ubuntu 24.04+ (`glibc 2.39`, max ELF symbol `GLIBC_2.38`, compatible with Ubuntu 24.04 / 26.04 / Debian 13+) alongside native Ubuntu 26.04 (`glibc 2.43`).
+
+### Fixed
+
+- Fixed an upstream stack out-of-bounds read in `GPU2D_OpenGL.cpp` (`bgExtPalDirty.CheckRange(pal, pal + 16)` → `bgExtPalDirty.CheckRange(pal, 16)`) where extended-palette slots 2 and 3 read past the end of `NonStupidBitField<64>` (`Data[1]`). On GCC 13 / Ubuntu 24.04, whenever the bottom screen was off, non-zero stack data triggered 192 per-scanline flushes/frame, dropping *New Super Mario Bros.* New Game intro and black-background `World 1-1` level intro screens to `0.22x` (`13 FPS`, now `2.50x–3.62x` / `150–216 FPS`) in both Classic and Compute GLES.
+- Guarded `bitsCount == 0` in `NonStupidBitField::SetRange()` / `CheckRange()` (`NonStupidBitfield.h`) and empty VRAM ranges (`rangeinfo[r+1] == 0`) in `GPU2D_OpenGL.cpp` to prevent undefined `>> 64` shift behavior.
+
+## [1.4.0-es3] - 2026-12-08
+
+### Added
+
+- Initial **melonDS ES3** OpenGL ES 3.0 / 3.2 port of `melonds-ds` + bundled `melonDS` (`third_party/melonDS/`), supporting 2D Hardware (`blackmagic3`), 3D Classic ES 3.0+, and 3D Compute ES 3.2 on Linux ARM64 Wayland & GBM/KMS with zero X11/XWayland or desktop `libGL` link dependencies.
+- Independent libretro core identity (`melonDS ES3`, `melondses3_libretro.so`, `melondses3_libretro.info`).
+- ARM Mali-G610 driver compatibility fixes (signed `GL_INT` `ivec3` polygon attributes, `glTexStorage3D` texture cache, feedback-loop detachment in edge/fog passes, and mid-game resolution-switch FBO rebinding).
+
 ## [1.4.0] - 2026-09-27
 
 ### Added

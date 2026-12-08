@@ -82,6 +82,32 @@ Using exact savestate replay (`--batch-state`) after pre-compiling Compute shade
 | **Compute 4x** | 59.1 | 46.4 FPS | 33.81 ms | 249 / 800 (31.1%) | 2 / 8 |
 
 ### Recommendations
-- **Compute 2x** is the sweet spot on ARM Mali-G610: **+54% faster than Software 1x**, crisp 2x resolution, near bit-exact DS accuracy, and 99.4% on-time frame delivery at 100% speed (7/8 scenes with `0/100` missed frames).
-- **Compute 1x** achieves **0/800 missed frames** and a flat `16.72 ms` frametime across all scenes for users preferring native pixel-perfect rendering with zero stutters.
-- **Compute 4x** exceeds `16.7 ms` on heavy 3D-update frames (`20–34 ms`) due to Mali-G610 fillrate limits and is best reserved for faster GPUs or less alpha-intensive scenes.
+- **Compute `2x`–`3x`** is the sweet spot on ARM Mali-G610: near bit-exact DS accuracy, crisp upscaling, and rock-solid 60 Hz pacing (`0/720` drops in *Mario Kart DS* at `3x` even with per-frame `glFinish()`).
+- **Compute `1x`** achieves **0/800 missed frames** and a flat `16.72 ms` frametime across all scenes for native pixel-perfect rendering.
+- **Compute `4x`** is now playable above 60 FPS across *Mario Kart DS* (`93.5 FPS` avg), *New Super Mario Bros.* (`105–228 FPS`), and *Pokémon HeartGold* (`0.4%` drops vs `25.6%` before optimization).
+
+---
+
+## 4. Bit-Exact Compute GLES 3.2 Optimization Benchmarks
+
+Verified on ARM Mali-G610 (`Release -O3`, native GBM/EGL, `0` GL errors, **`MAE = 0.000000`** with `0` differing pixels against the unoptimized Compute baseline):
+
+| Benchmark | Pre-Optimization | Post-Optimization | Gain |
+|---|---:|---:|---|
+| *Mario Kart DS* — Compute `3x` (avg, per-frame `glFinish`) | 91.1 FPS (1.52x) | **121.0 FPS (2.02x)** | **+32.8%** (`0 / 720` drops) |
+| *Mario Kart DS* — Compute `4x` (avg) | 65.0 FPS (1.09x) | **93.5 FPS (1.56x)** | **+43.8%** (`84–103 FPS`) |
+| *Pokémon HeartGold* — Compute `4x` (`>16.7 ms` frame drops) | 25.6% | **0.4%** | **64× fewer drops** |
+
+---
+
+## 5. *New Super Mario Bros.* 2D Extended-Palette OOB Fix Verification (`glibc 2.39` / GCC 13.3)
+
+Measured on ARM Mali-G610 using the Ubuntu 24.04 (`glibc 2.39`, GCC 13.3.0) Release `-O3` binary across fresh New Game boot, World 1 overworld, black-background 2D level intro (`World 1-1 / Mario × 5`), and Level 1-1 gameplay (`0` GL errors):
+
+| Scene | Before (`glibc 2.39`, Classic 2x) | After (`glibc 2.39`, Classic 2x) | After (`glibc 2.39`, Compute 4x) | GL Calls/Frame (Before → After) |
+|---|---:|---:|---:|---|
+| New Game Intro (`nsmb_720`) | 13.4 FPS (`0.22x`) | **170.9 FPS (`2.86x`)** | **183.2 FPS (`3.06x`)** | — |
+| New Game Intro (`nsmb_950`) | 13.1 FPS (`0.22x`) | **149.5 FPS (`2.50x`)** | **149.7 FPS (`2.50x`)** | `drawArrays 960 → 10`, `bindFB 1922 → 22`, `clear 192 → 2` |
+| World 1 3D Map (`nsmb_w1_1450`) | 124.7 FPS (`2.08x`) | **139.6 FPS (`2.33x`)** | **105.4 FPS (`1.76x`)** | `drawArrays 32..196 → 9`, `clear 6..46 → 2` |
+| Black-BG 2D Level Intro (`nsmb_l1_220`) | 13.3 FPS (`0.22x`) | **214.7 FPS (`3.59x`)** | **216.5 FPS (`3.62x`)** | `drawArrays 888 → 7`, `bindFB 1902 → 16`, `clear 190 → 2` |
+| Level 1-1 Gameplay (`nsmb_l1_450`) | 224.9 FPS (`3.76x`) | **276.3 FPS (`4.62x`)** | **228.3 FPS (`3.82x`)** | — |

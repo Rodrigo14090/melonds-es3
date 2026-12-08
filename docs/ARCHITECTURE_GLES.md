@@ -57,3 +57,24 @@ Real-hardware testing on **ARM Mali-G610 (`OpenGL ES 3.2 v1.g24p0`)** uncovered 
 ### E. Mid-Game Resolution Switch `GL_INVALID_FRAMEBUFFER_OPERATION` (`src/libretro/render/opengl.cpp`)
 - **Symptom:** Changing internal resolution (`1x ↔ 2x ↔ 4x`) or switching between Classic and Compute at runtime left `GL_DRAW_FRAMEBUFFER` unbound/stale on the first frame after `ApplyRendererSettings()`, triggering `GL_INVALID_FRAMEBUFFER_OPERATION (0x506)`.
 - **Fix:** Ensured `InitFrameState()` calls `BindState()` after applying updated renderer settings so all FBO attachments and viewport state are re-established cleanly before rendering.
+
+---
+
+## 5. Bit-Exact OpenGL ES 3.2 Compute Renderer Optimizations
+
+Profiling `GPU3D_Compute` pass-by-pass on **ARM Mali-G610** showed ~60% of GPU time in `Rasterise` and ~18% in `DepthBlend`. Four **100% bit-exact (`MAE = 0.000000`, 0 differing pixels)** optimizations were implemented in `third_party/melonDS/src/GPU3D_Compute.cpp` and `src/GPU3D_Compute_shaders.h`:
+
+1. **`TileSize = 16` for `ScaleFactor 2..8`:** Increases workgroup size from `8×8` to `16×16` (`256` threads/workgroup) at `2x`–`8x` scales (with `MaxWorkTiles = TilesPerLine * TileLines * 24` when `TileSize >= 16`), improving Mali-G610 warp occupancy and reducing binning/work-list overhead.
+2. **Exact Float + 1-Step `umulExtended` `CalcYFactorX()`:** Replaces the iterative 64-bit software division (`Div64_32_32`) and `startTable[256]` lookup across all 16 `Rasterise` compute shaders with a fast float reciprocal estimate refined by a single exact `umulExtended` integer correction step, producing identical bit-for-bit interpolants.
+3. **Dead Attribute & Anti-Aliasing Layer Skipping:** Skips `AttrTiles` writes/reads when `(DispCnt & 0x30U) == 0U` (neither Edge Marking nor Fog enabled) and skips 2nd-layer `FinalTileMemory` writes/reads when anti-aliasing is disabled.
+4. **SSBO / UBO Buffer Orphaning:** Calls `glBufferData(..., nullptr, GL_STREAM_DRAW)` before `glBufferSubData` on `YSpanSetupMemory`, `RenderPolygonMemory`, and `MetaUniformMemory` to avoid implicit driver synchronization stalls on in-flight frames (intentionally omitting `YSpanIndicesTextureMemory`, whose `GL_TEXTURE_BUFFER` binding must remain intact).
+
+---
+
+## 6. Upstream `GPU2D_OpenGL` Extended-Palette Stack OOB & `NonStupidBitField` UB Fix
+
+Real-world testing of *New Super Mario Bros.* on Ubuntu 24.04 (`GCC 13.3` / `glibc 2.39`) exposed a severe `0.22x` (`~13 FPS`) slowdown in both Classic and Compute GLES whenever the bottom screen was turned off (New Game intro cutscene and black-background `World 1-1` level intro), while Software remained at full speed and `GCC 15.2` masked the issue:
+
+- **Root Cause (`GPU2D_OpenGL.cpp` line 652):** `GLRenderer2D::UpdateAndRender()` called `bgExtPalDirty.CheckRange(pal, pal + 16)` on a `NonStupidBitField<64>` (which has only one 64-bit word, `Data[0]`). Because `CheckRange(startBit, bitsCount)` takes a **count** (`16`) rather than an end index, extended palette slots `2` (`pal = 32`) and `3` (`pal = 48`) passed `bitsCount = 48 / 64` (`endBit = 80 / 112`), causing an **out-of-bounds stack read of `bgExtPalDirty.Data[1]`**.
+- **Why it triggered specifically when the bottom screen was off on GCC 13:** GCC 13 placed Engine B's uninitialized temporary `_bgDirty` immediately after `bgExtPalDirty` on the stack (`[sp + 0xd0]`). When Engine B was active (`screenon == true`), `DeriveState()` overwrote `[sp + 0xd0]` with `0` on each scanline; when Engine B was off (`screenon == false`), non-zero stack data remained at `[sp + 0xd0]`, making Engine A believe BG extended palettes changed on **all 192 scanlines** and triggering 192 `PrerenderLayer` + `DoRenderSprites` + `RenderScreen` flushes per frame.
+- **Additional `NonStupidBitField` UB Fix (`NonStupidBitfield.h`):** Added `if (bitsCount == 0)` early returns in `SetRange()` and `CheckRange()` (plus `rangeinfo[r+1] == 0` guard in `GPU2D_OpenGL.cpp`) to prevent undefined `>> 64` shifts on ARM64 when checking unconfigured BG layers.

@@ -1,5 +1,5 @@
 diff --git a/src/GPU2D_OpenGL.cpp b/src/GPU2D_OpenGL.cpp
-index b823658e..2463bdbc 100644
+index b823658e..3e8bf3fc 100644
 --- a/src/GPU2D_OpenGL.cpp
 +++ b/src/GPU2D_OpenGL.cpp
 @@ -38,6 +38,20 @@ using Platform::LogLevel;
@@ -168,6 +168,24 @@ index b823658e..2463bdbc 100644
  }
  
  
+@@ -608,7 +627,7 @@ void GLRenderer2D::UpdateAndRender(int line)
+         // (would require parsing the tilemap)
+         for (int r = 0; r < 4; r+=2)
+         {
+-            if (rangeinfo[r] == 0xFFFFFFFF)
++            if (rangeinfo[r] == 0xFFFFFFFF || rangeinfo[r+1] == 0)
+                 continue;
+ 
+             bool dirty = false;
+@@ -630,7 +649,7 @@ void GLRenderer2D::UpdateAndRender(int line)
+         if ((cfg.Type == 1 || cfg.Type == 3) && (cfg.PalOffset > 0))
+         {
+             u32 pal = cfg.PalOffset - 1;
+-            if (bgExtPalDirty.CheckRange(pal, pal + 16))
++            if (bgExtPalDirty.CheckRange(pal, 16))
+                 layer_pre_dirty |= (1 << layer);
+         }
+         else if (cfg.Type <= 4)
 @@ -732,8 +751,10 @@ void GLRenderer2D::UpdateAndRender(int line)
              }
          }
@@ -245,7 +263,7 @@ index b823658e..2463bdbc 100644
      glBindBuffer(GL_UNIFORM_BUFFER, ScanlineConfigUBO);
      glBufferSubData(GL_UNIFORM_BUFFER,
 diff --git a/src/GPU3D_Compute.cpp b/src/GPU3D_Compute.cpp
-index e3277496..47fe124d 100644
+index e3277496..ae97db6a 100644
 --- a/src/GPU3D_Compute.cpp
 +++ b/src/GPU3D_Compute.cpp
 @@ -41,7 +41,21 @@ bool ComputeRenderer3D::CompileShader(GLuint& shader, const std::string& source,
@@ -279,7 +297,63 @@ index e3277496..47fe124d 100644
      Texcache.Reset();
  
      glDeleteBuffers(1, &YSpanSetupMemory);
-@@ -1213,7 +1228,7 @@ void ComputeRenderer3D::RenderFrame()
+@@ -335,14 +350,14 @@ void ComputeRenderer3D::SetRenderSettings(int scale, bool highResolutionCoordina
+     ScreenWidth = 256 * ScaleFactor;
+     ScreenHeight = 192 * ScaleFactor;
+ 
+-    //Starting at 4.5x we want to double TileSize every time scale doubles
+-    TileScale = 2 * ScaleFactor / 9;
+-    TileScale = GetMSBit(TileScale);
+-    TileScale <<= 1;
+-    TileScale += TileScale == 0;
+-
+-    std::printf("Scale: %d\n", ScaleFactor);
+-    std::printf("TileScale: %d\n", TileScale);
++    // Use TileSize=16 for 2x..8x (exact divisors, 16x16=256 threads/WG = 16 Valhall warps,
++    // 4x fewer tiles/workgroups and far better DRAM coalescing on tile-based mobile GPUs).
++    if (ScaleFactor >= 9)
++        TileScale = 4;
++    else if (ScaleFactor >= 2)
++        TileScale = 2;
++    else
++        TileScale = 1;
+ 
+     TileSize = std::min(8 * TileScale, 32);
+     CoarseTileCountY = TileSize < 32 ? 4 : 6;
+@@ -356,7 +371,8 @@ void ComputeRenderer3D::SetRenderSettings(int scale, bool highResolutionCoordina
+ 
+     HiresCoordinates = highResolutionCoordinates;
+ 
+-    MaxWorkTiles = TilesPerLine*TileLines*16;
++    // 24x overdraw budget per 16x16 tile (safe even on dense 2048-poly scenes, ~226 MiB @ 4x)
++    MaxWorkTiles = TilesPerLine*TileLines*(TileSize >= 16 ? 24 : 16);
+ 
+     for (int i = 0; i < tilememoryLayer_Num; i++)
+     {
+@@ -973,12 +989,14 @@ void ComputeRenderer3D::RenderFrame()
+     if (numYSpans > 0)
+     {
+         glBindBuffer(GL_SHADER_STORAGE_BUFFER, YSpanSetupMemory);
++        glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(SpanSetupY)*MaxYSpanSetups, nullptr, GL_STREAM_DRAW);
+         glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(SpanSetupY)*numYSpans, YSpanSetups);
+ 
+         glBindBuffer(GL_TEXTURE_BUFFER, YSpanIndicesTextureMemory);
+         glBufferSubData(GL_TEXTURE_BUFFER, 0, numSetupIndices*4*2, YSpanIndices.data());
+ 
+         glBindBuffer(GL_SHADER_STORAGE_BUFFER, RenderPolygonMemory);
++        glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(RenderPolygon)*2048, nullptr, GL_STREAM_DRAW);
+         glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, GPU3D.RenderNumPolygons*sizeof(RenderPolygon), RenderPolygons);
+         // we haven't accessed image data yet, so we don't need to invalidate anything
+     }
+@@ -1053,6 +1071,7 @@ void ComputeRenderer3D::RenderFrame()
+     }
+ 
+     glBindBuffer(GL_UNIFORM_BUFFER, MetaUniformMemory);
++    glBufferData(GL_UNIFORM_BUFFER, sizeof(MetaUniform), nullptr, GL_STREAM_DRAW);
+     glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(MetaUniform), &meta);
+     glBindBufferBase(GL_UNIFORM_BUFFER, 0, MetaUniformMemory);
+ 
+@@ -1213,7 +1232,7 @@ void ComputeRenderer3D::RenderFrame()
      
      glUseProgram(ShaderFinalPass[finalPassShader]);
      glDispatchCompute(ScreenWidth/32, ScreenHeight, 1);
@@ -289,25 +363,47 @@ index e3277496..47fe124d 100644
      glBindSampler(0, 0);
      glBindSampler(1, 0);
 diff --git a/src/GPU3D_Compute_shaders.h b/src/GPU3D_Compute_shaders.h
-index 2783cf32..0d3847b8 100644
+index 2783cf32..c673dfad 100644
 --- a/src/GPU3D_Compute_shaders.h
 +++ b/src/GPU3D_Compute_shaders.h
-@@ -106,12 +106,12 @@ int CalcYFactorX(XSpanSetup span, int x)
+@@ -105,16 +105,29 @@ int CalcYFactorX(XSpanSetup span, int x)
+     if (span.X0 != span.X1)
      {
          uint numLo = uint(x) * uint(span.W0);
-         uint numHi = 0U;
+-        uint numHi = 0U;
 -        numHi |= numLo >> (32U-YFactorShift);
-+        numHi |= numLo >> (32-YFactorShift);
-         numLo <<= YFactorShift;
+-        numLo <<= YFactorShift;
++        uint den = numLo + uint(span.X1 - span.X0 - x) * uint(span.W1);
  
-         uint den = uint(x) * uint(span.W0) + uint(span.X1 - span.X0 - x) * uint(span.W1);
- 
+-        uint den = uint(x) * uint(span.W0) + uint(span.X1 - span.X0 - x) * uint(span.W1);
+-
 -        if (den == 0)
 +        if (den == 0U)
              return 0;
++
++        // Exact floor((numLo << 8) / den), strictly in [0, 256] since numLo <= den
++        uint nHi = numLo >> 24U;
++        uint nLo = numLo << 8U;
++        uint q = uint(floor((float(numLo) * 256.0) / float(den)));
++        uint pHi, pLo;
++        umulExtended(q, den, pHi, pLo);
++        if (pHi > nHi || (pHi == nHi && pLo > nLo))
++        {
++            q--;
++        }
          else
-             return int(Div64_32_32(numHi, numLo, den));
-@@ -167,12 +167,12 @@ int CalcYFactorY(YSpanSetup span, int i)
+-            return int(Div64_32_32(numHi, numLo, den));
++        {
++            uint p2Lo = pLo + den;
++            uint p2Hi = pHi + ((p2Lo < pLo) ? 1U : 0U);
++            if (p2Hi < nHi || (p2Hi == nHi && p2Lo <= nLo))
++                q++;
++        }
++        return int(q);
+     }
+     else
+     {
+@@ -167,12 +180,12 @@ int CalcYFactorY(YSpanSetup span, int i)
      */
      uint numLo = uint(abs(i)) * uint(span.W0n);
      uint numHi = 0U;
@@ -323,7 +419,7 @@ index 2783cf32..0d3847b8 100644
      {
          return 0;
      }
-@@ -271,7 +271,9 @@ const std::string BinningBuffer{R"(
+@@ -271,7 +284,9 @@ const std::string BinningBuffer{R"(
  
  layout (std430, binding = 6) buffer BinResultBuffer
  {
@@ -334,7 +430,7 @@ index 2783cf32..0d3847b8 100644
      uint SortedWorkOffset[MaxVariants];
  
      uvec4 SortWorkWorkCount;
-@@ -282,6 +284,11 @@ layout (std430, binding = 6) buffer BinResultBuffer
+@@ -282,6 +297,11 @@ layout (std430, binding = 6) buffer BinResultBuffer
      //uint WorkOffsets[TilesPerLine*TileLines*BinStride];
  };
  
@@ -346,7 +442,7 @@ index 2783cf32..0d3847b8 100644
  const int BinningCoarseMaskStart = 0;
  const int BinningMaskStart = BinningCoarseMaskStart+TilesPerLine*TileLines*CoarseBinStride;
  const int BinningWorkOffsetsStart = BinningMaskStart+TilesPerLine*TileLines*BinStride;
-@@ -305,8 +312,8 @@ layout (std430, binding = 7) buffer WorkDescBuffer
+@@ -305,8 +325,8 @@ layout (std430, binding = 7) buffer WorkDescBuffer
      uvec2 WorkDescs[];
  };
  
@@ -357,7 +453,7 @@ index 2783cf32..0d3847b8 100644
  
  )"};
  
-@@ -332,9 +339,9 @@ layout (std430, binding = 5) buffer ResultBuffer
+@@ -332,9 +352,9 @@ layout (std430, binding = 5) buffer ResultBuffer
      uint ResultValue[];
  };
  
@@ -370,7 +466,16 @@ index 2783cf32..0d3847b8 100644
  )"};
  
  const char* Common = R"(
-@@ -388,18 +395,18 @@ uint Umulh(uint a, uint b)
+@@ -379,7 +399,7 @@ const int YFactorShift = 9;
+ const int YFactorShift = 8;
+ #endif
+ 
+-#if defined(InterpSpans) || defined(Rasterise)
++#if defined(InterpSpans)
+ uint Umulh(uint a, uint b)
+ {
+     uint lo, hi;
+@@ -388,18 +408,18 @@ uint Umulh(uint a, uint b)
  }
  
  const uint startTable[256] = uint[256](
@@ -396,7 +501,7 @@ index 2783cf32..0d3847b8 100644
  
      z += Umulh(z, my * z);
      z += Umulh(z, my * z);
-@@ -409,11 +416,11 @@ uint Div(uint x, uint y, out uint r)
+@@ -409,11 +429,11 @@ uint Div(uint x, uint y, out uint r)
      if(r >= y)
      {
          r = r - y;
@@ -410,7 +515,7 @@ index 2783cf32..0d3847b8 100644
          }
      }
  
-@@ -438,7 +445,7 @@ uint Div64_32_32(uint numHi, uint numLo, uint den)
+@@ -438,7 +458,7 @@ uint Div64_32_32(uint numHi, uint numLo, uint den)
      // We also shift numer by the same amount. This cannot overflow because numHi < den.
      // The expression (-shift & 63) is the same as (64 - shift), except it avoids the UB of shifting
      // by 64. (it's also UB in GLSL!!!!)
@@ -419,7 +524,7 @@ index 2783cf32..0d3847b8 100644
      den <<= shift;
      numHi <<= shift;
      numHi |= (numLo >> (-shift & 31U)) & uint(-int(shift) >> 31);
-@@ -458,7 +465,7 @@ uint Div64_32_32(uint numHi, uint numLo, uint den)
+@@ -458,7 +478,7 @@ uint Div64_32_32(uint numHi, uint numLo, uint den)
      uint qhat = Div(numHi, den1, rhat);
      uint c1 = qhat * den0;
      uint c2 = rhat * b + num1;
@@ -428,7 +533,7 @@ index 2783cf32..0d3847b8 100644
      uint q1 = qhat & 0xFFFFU;
  
      // Compute the true (partial) remainder.
-@@ -469,7 +476,7 @@ uint Div64_32_32(uint numHi, uint numLo, uint den)
+@@ -469,11 +489,13 @@ uint Div64_32_32(uint numHi, uint numLo, uint den)
      qhat = Div(rem, den1, rhat);
      c1 = qhat * den0;
      c2 = rhat * b + num0;
@@ -437,7 +542,13 @@ index 2783cf32..0d3847b8 100644
  
      return bitfieldInsert(qhat, q1, 16, 16);
  }
-@@ -516,7 +523,7 @@ int InterpolateAttrLinear(int y0, int y1, int i, int irecip, int idiff)
++#endif
+ 
++#if defined(InterpSpans) || defined(Rasterise)
+ int InterpolateAttrPersp(int y0, int y1, int ifactor)
+ {
+     if (y0 == y1)
+@@ -516,7 +538,7 @@ int InterpolateAttrLinear(int y0, int y1, int i, int irecip, int idiff)
          uint offset = uint(idiff-i);
  #endif
          umulExtended(uint(y0-y1)*offset, uint(irecip), mulHi, mulLo);
@@ -446,7 +557,7 @@ index 2783cf32..0d3847b8 100644
          mulHi += carry;
          return y1 + int((mulLo >> 30) | (mulHi << (32 - 30)));
          //return y1 + int(((int64_t(y0-y1) * int64_t(offset) * int64_t(irecip)) + int64_t(3<<24)) >> 30);
-@@ -526,7 +533,7 @@ int InterpolateAttrLinear(int y0, int y1, int i, int irecip, int idiff)
+@@ -526,7 +548,7 @@ int InterpolateAttrLinear(int y0, int y1, int i, int irecip, int idiff)
  uint InterpolateZZBuffer(int z0, int z1, int i, int irecip, int idiff)
  {
      if (z0 == z1)
@@ -455,7 +566,7 @@ index 2783cf32..0d3847b8 100644
  
      uint base, disp, factor;
      if (z0 < z1)
-@@ -545,7 +552,7 @@ uint InterpolateZZBuffer(int z0, int z1, int i, int irecip, int idiff)
+@@ -545,7 +567,7 @@ uint InterpolateZZBuffer(int z0, int z1, int i, int irecip, int idiff)
  #ifdef InterpSpans
      int shiftl = 0;
      const int shiftr = 22;
@@ -464,7 +575,7 @@ index 2783cf32..0d3847b8 100644
      {
          shiftl = findMSB(disp) - 9;
          disp >>= shiftl;
-@@ -557,7 +564,7 @@ uint InterpolateZZBuffer(int z0, int z1, int i, int irecip, int idiff)
+@@ -557,7 +579,7 @@ uint InterpolateZZBuffer(int z0, int z1, int i, int irecip, int idiff)
  #endif
      uint mulLo, mulHi;
  
@@ -473,7 +584,7 @@ index 2783cf32..0d3847b8 100644
  
      return base + (((mulLo >> shiftr) | (mulHi << (32 - shiftr))) << shiftl);
  /*
-@@ -597,29 +604,29 @@ uint InterpolateZZBuffer(int z0, int z1, int i, int irecip, int idiff)
+@@ -597,29 +619,29 @@ uint InterpolateZZBuffer(int z0, int z1, int i, int irecip, int idiff)
  uint InterpolateZWBuffer(int z0, int z1, int ifactor)
  {
      if (z0 == z1)
@@ -508,7 +619,7 @@ index 2783cf32..0d3847b8 100644
          return uint(z1) + ((mulLo >> YFactorShift) | (mulHi << (32-YFactorShift)));
      }
  #endif
-@@ -642,7 +649,7 @@ const std::string InterpSpans =
+@@ -642,7 +664,7 @@ const std::string InterpSpans =
      YSpanSetupBuffer + R"(
  layout (local_size_x = 32) in;
  
@@ -517,7 +628,7 @@ index 2783cf32..0d3847b8 100644
  
  void main()
  {
-@@ -716,7 +723,7 @@ void main()
+@@ -716,7 +738,7 @@ void main()
          xspan.InsideEnd = xspan.X1;
  
      bool isShadowMask = ((polygon.Attr & 0x3F000030U) == 0x00000030U);
@@ -526,7 +637,7 @@ index 2783cf32..0d3847b8 100644
  
      if (fillAllEdges || spanL.X1 < spanL.X0 || spanL.Increment <= 0x40000)
          xspan.Flags |= XSpanSetup_FillLeft;
-@@ -841,7 +848,10 @@ layout (local_size_x = 32) in;
+@@ -841,7 +863,10 @@ layout (local_size_x = 32) in;
  
  void main()
  {
@@ -538,7 +649,7 @@ index 2783cf32..0d3847b8 100644
  }
  
  )";
-@@ -852,8 +862,8 @@ layout (local_size_x = ClearCoarseBinMaskLocalSize) in;
+@@ -852,8 +877,8 @@ layout (local_size_x = ClearCoarseBinMaskLocalSize) in;
  
  void main()
  {
@@ -549,7 +660,7 @@ index 2783cf32..0d3847b8 100644
  }
  
  )";
-@@ -945,9 +955,10 @@ void main()
+@@ -945,9 +970,10 @@ void main()
      ivec2 coarseBotRight = coarseTopLeft + ivec2(CoarseTileW-1, CoarseTileH-1);
  
      bool binned = false;
@@ -562,7 +673,7 @@ index 2783cf32..0d3847b8 100644
      }
  
  #if 0
-@@ -972,7 +983,8 @@ void main()
+@@ -972,7 +998,8 @@ void main()
  
          int polygonIdx = groupIdx * 32 + bit;
  
@@ -572,7 +683,7 @@ index 2783cf32..0d3847b8 100644
              binnedMask |= 1U << bit;
      }
  
-@@ -985,10 +997,10 @@ void main()
+@@ -985,10 +1012,10 @@ void main()
  
      if (binnedMask != 0U)
      {
@@ -585,7 +696,7 @@ index 2783cf32..0d3847b8 100644
  
          int idx = 0;
          while (binnedMask != 0U)
-@@ -999,8 +1011,8 @@ void main()
+@@ -999,8 +1026,8 @@ void main()
              int polygonIdx = groupIdx * 32 + bit;
              int variantIdx = Polygons[polygonIdx].Variant;
  
@@ -596,7 +707,7 @@ index 2783cf32..0d3847b8 100644
  
              idx++;
          }
-@@ -1016,14 +1028,19 @@ layout (local_size_x = 32) in;
+@@ -1016,14 +1043,19 @@ layout (local_size_x = 32) in;
  
  void main()
  {
@@ -621,7 +732,7 @@ index 2783cf32..0d3847b8 100644
      }
  }
  
-@@ -1039,7 +1056,7 @@ layout (local_size_x = 32) in;
+@@ -1039,7 +1071,7 @@ layout (local_size_x = 32) in;
  
  void main()
  {
@@ -630,7 +741,7 @@ index 2783cf32..0d3847b8 100644
      {
          uvec2 workDesc = WorkDescs[WorkDescsUnsortedStart + gl_GlobalInvocationID.x];
          int inVariantOffset = int(bitfieldExtract(workDesc.y, 11, 21));
-@@ -1047,7 +1064,7 @@ void main()
+@@ -1047,7 +1079,7 @@ void main()
          int variantIdx = Polygons[polygonIdx].Variant;
  
          int sortedIndex = int(SortedWorkOffset[variantIdx]) + inVariantOffset;
@@ -639,7 +750,7 @@ index 2783cf32..0d3847b8 100644
      }
  }
  
-@@ -1075,7 +1092,7 @@ void main()
+@@ -1075,7 +1107,7 @@ void main()
  {
      uvec2 workDesc = WorkDescs[WorkDescsSortedStart + SortedWorkOffset[CurVariant] + gl_WorkGroupID.z];
      Polygon polygon = Polygons[bitfieldExtract(workDesc.y, 0, 11)];
@@ -648,16 +759,73 @@ index 2783cf32..0d3847b8 100644
      int tileOffset = int(bitfieldExtract(workDesc.y, 11, 21)) * TileSize * TileSize + TileSize * int(gl_LocalInvocationID.y) + int(gl_LocalInvocationID.x);
  
      uint color = 0U;
-@@ -1092,7 +1109,7 @@ void main()
+@@ -1092,37 +1124,41 @@ void main()
                  || (insideRightEdge && (xspan.Flags & XSpanSetup_FillRight) != 0U)
                  || (insidePolygonInside && (xspan.Flags & XSpanSetup_FillInside) != 0U)))
          {
 -            uint attr = 0;
+-            if (position.y == polygon.YTop)
+-                attr |= 0x4U;
+-            else if (position.y == polygon.YBot - 1)
+-                attr |= 0x8U;
+-
+-            if (insideLeftEdge)
 +            uint attr = 0U;
-             if (position.y == polygon.YTop)
-                 attr |= 0x4U;
-             else if (position.y == polygon.YBot - 1)
-@@ -1130,7 +1147,7 @@ void main()
++            bool needEdgeAttr = (DispCnt & 0x30U) != 0U;
++            if (needEdgeAttr)
+             {
+-                attr |= 0x1U;
++                if (position.y == polygon.YTop)
++                    attr |= 0x4U;
++                else if (position.y == polygon.YBot - 1)
++                    attr |= 0x8U;
+ 
+-                int cov = xspan.EdgeCovL;
+-                if (cov < 0)
++                if (insideLeftEdge)
+                 {
+-                    int xcov = xspan.CovLInitial + (xspan.EdgeCovL & 0x3FF) * (position.x - xspan.X0);
+-                    cov = min(xcov >> 5, 31);
+-                }
++                    attr |= 0x1U;
+ 
+-                attr |= uint(cov) << 8;
+-            }
+-            else if (insideRightEdge)
+-            {
+-                attr |= 0x2U;
++                    int cov = xspan.EdgeCovL;
++                    if (cov < 0)
++                    {
++                        int xcov = xspan.CovLInitial + (xspan.EdgeCovL & 0x3FF) * (position.x - xspan.X0);
++                        cov = min(xcov >> 5, 31);
++                    }
+ 
+-                int cov = xspan.EdgeCovR;
+-                if (cov < 0)
+-                {
+-                    int xcov = xspan.CovRInitial + (xspan.EdgeCovR & 0x3FF) * (position.x - xspan.InsideEnd);
+-                    cov = max(0x1F - (xcov >> 5), 0);
++                    attr |= uint(cov) << 8;
+                 }
++                else if (insideRightEdge)
++                {
++                    attr |= 0x2U;
+ 
+-                attr |= uint(cov) << 8;
++                    int cov = xspan.EdgeCovR;
++                    if (cov < 0)
++                    {
++                        int xcov = xspan.CovRInitial + (xspan.EdgeCovR & 0x3FF) * (position.x - xspan.InsideEnd);
++                        cov = max(0x1F - (xcov >> 5), 0);
++                    }
++
++                    attr |= uint(cov) << 8;
++                }
+             }
+ 
+             uint z;
+@@ -1130,7 +1166,7 @@ void main()
  
              if (xspan.X0 == xspan.X1)
              {
@@ -666,7 +834,55 @@ index 2783cf32..0d3847b8 100644
                  u = xspan.TexcoordU0;
                  v = xspan.TexcoordV0;
                  vr = xspan.ColorR0;
-@@ -1189,11 +1206,11 @@ void main()
+@@ -1139,17 +1175,36 @@ void main()
+             }
+             else
+             {
+-                int ifactor = CalcYFactorX(xspan, position.x);
+                 int idiff = xspan.X1 - xspan.X0;
+                 int i = position.x - xspan.X0;
++                bool isLinear = (xspan.Flags & XSpanSetup_Linear) != 0U;
+ 
+ #ifdef ZBuffer
+                 z = InterpolateZZBuffer(xspan.Z0, xspan.Z1, i, xspan.XRecip, idiff);
++                if (!isLinear)
++                {
++                    int ifactor = CalcYFactorX(xspan, position.x);
++                    u = InterpolateAttrPersp(xspan.TexcoordU0, xspan.TexcoordU1, ifactor);
++                    v = InterpolateAttrPersp(xspan.TexcoordV0, xspan.TexcoordV1, ifactor);
++
++                    vr = InterpolateAttrPersp(xspan.ColorR0, xspan.ColorR1, ifactor);
++                    vg = InterpolateAttrPersp(xspan.ColorG0, xspan.ColorG1, ifactor);
++                    vb = InterpolateAttrPersp(xspan.ColorB0, xspan.ColorB1, ifactor);
++                }
++                else
++                {
++                    u = InterpolateAttrLinear(xspan.TexcoordU0, xspan.TexcoordU1, i, xspan.XRecip, idiff);
++                    v = InterpolateAttrLinear(xspan.TexcoordV0, xspan.TexcoordV1, i, xspan.XRecip, idiff);
++
++                    vr = InterpolateAttrLinear(xspan.ColorR0, xspan.ColorR1, i, xspan.XRecip, idiff);
++                    vg = InterpolateAttrLinear(xspan.ColorG0, xspan.ColorG1, i, xspan.XRecip, idiff);
++                    vb = InterpolateAttrLinear(xspan.ColorB0, xspan.ColorB1, i, xspan.XRecip, idiff);
++                }
+ #endif
+ #ifdef WBuffer
++                int ifactor = CalcYFactorX(xspan, position.x);
+                 z = InterpolateZWBuffer(xspan.Z0, xspan.Z1, ifactor);
+-#endif
+-                if ((xspan.Flags & XSpanSetup_Linear) == 0U)
++                if (!isLinear)
+                 {
+                     u = InterpolateAttrPersp(xspan.TexcoordU0, xspan.TexcoordU1, ifactor);
+                     v = InterpolateAttrPersp(xspan.TexcoordV0, xspan.TexcoordV1, ifactor);
+@@ -1167,6 +1222,7 @@ void main()
+                     vg = InterpolateAttrLinear(xspan.ColorG0, xspan.ColorG1, i, xspan.XRecip, idiff);
+                     vb = InterpolateAttrLinear(xspan.ColorB0, xspan.ColorB1, i, xspan.XRecip, idiff);
+                 }
++#endif
+             }
+ 
+ #ifndef ShadowMask
+@@ -1189,11 +1245,11 @@ void main()
  #endif
  
  #ifdef NoTexture
@@ -682,7 +898,7 @@ index 2783cf32..0d3847b8 100644
  
  #ifdef UseTexture
              vec2 uvf = vec2(ivec2(u, v)) * vec2(1.0 / 16.0) * InvTextureSize;
-@@ -1205,48 +1222,48 @@ void main()
+@@ -1205,56 +1261,57 @@ void main()
              {
                  uvf.y += CaptureYOffset;
                  if (TexIsCapture == 1)
@@ -752,8 +968,10 @@ index 2783cf32..0d3847b8 100644
              {
                  color = r | (g << 8) | (b << 16) | (a << 24);
  
-@@ -1254,7 +1271,7 @@ void main()
-                 AttrTiles[tileOffset] = attr;
+                 DepthTiles[tileOffset] = z;
+-                AttrTiles[tileOffset] = attr;
++                if (needEdgeAttr && a == 31U)
++                    AttrTiles[tileOffset] = attr;
              }
  #else
 -            color = 0xFFFFFFFF; // doesn't really matter as long as it's not 0
@@ -761,7 +979,7 @@ index 2783cf32..0d3847b8 100644
              DepthTiles[tileOffset] = z;
  #endif
          }
-@@ -1288,7 +1305,7 @@ void PlotTranslucent(inout uint color, inout uint depth, inout uint attr, bool i
+@@ -1288,7 +1345,7 @@ void PlotTranslucent(inout uint color, inout uint depth, inout uint attr, bool i
          if (writeDepth)
              depth = tileDepth;
  
@@ -770,7 +988,7 @@ index 2783cf32..0d3847b8 100644
              blendAttr &= ~(1U<<15);
          attr = blendAttr;
  
-@@ -1298,11 +1315,11 @@ void PlotTranslucent(inout uint color, inout uint depth, inout uint attr, bool i
+@@ -1298,11 +1355,11 @@ void PlotTranslucent(inout uint color, inout uint depth, inout uint attr, bool i
          uint dstG = color & 0x003F00U;
          uint dstA = color & 0x1F000000U;
  
@@ -786,7 +1004,7 @@ index 2783cf32..0d3847b8 100644
          }
  
          color = (srcRB & 0x3F003FU) | (srcG & 0x003F00U) | max(dstA, srcA);
-@@ -1317,24 +1334,24 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
+@@ -1317,29 +1374,28 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
  
      while (coarseMask != 0U)
      {
@@ -815,10 +1033,24 @@ index 2783cf32..0d3847b8 100644
  
 -            uint polygonIdx = fineIdx + (coarseBit + coarseOffset) * 32;
 +            uint polygonIdx = fineIdx + (coarseBit + coarseOffset) * 32U;
++            uint polygonAttr = Polygons[polygonIdx].Attr;
  
              if (tileColor != 0U)
              {
-@@ -1370,10 +1387,10 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
+-                uint polygonAttr = Polygons[polygonIdx].Attr;
+-
+                 bool isShadowMask = ((polygonAttr & 0x3F000030U) == 0x00000030U);
+                 bool prevIsShadowMaskOld = prevIsShadowMask;
+                 prevIsShadowMask = isShadowMask;
+@@ -1347,7 +1403,6 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
+                 bool equalDepthTest = (polygonAttr & (1U << 14)) != 0U;
+ 
+                 uint tileDepth = DepthTiles[pixelindex];
+-                uint tileAttr = AttrTiles[pixelindex];
+ 
+                 uint dstattr = attr.x;
+ 
+@@ -1370,10 +1425,10 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
                      uint dstDepth = writeSecondLayer ? depth.y : depth.x;
                      if (!(equalDepthTest
  #ifdef WBuffer
@@ -831,7 +1063,7 @@ index 2783cf32..0d3847b8 100644
  #endif
                          : tileDepth < dstDepth))
                      {
-@@ -1384,10 +1401,10 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
+@@ -1384,10 +1439,10 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
                          dstattr = attr.y;
                          if (!(equalDepthTest
  #ifdef WBuffer
@@ -844,7 +1076,17 @@ index 2783cf32..0d3847b8 100644
  #endif
                              : tileDepth < depth.y))
                              continue;
-@@ -1422,7 +1439,7 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
+@@ -1398,7 +1453,8 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
+                     uint srcA = tileColor & 0x1F000000U;
+                     if (srcA == 0x1F000000U)
+                     {
+-                        srcAttr |= tileAttr;
++                        if ((DispCnt & 0x30U) != 0U)
++                            srcAttr |= AttrTiles[pixelindex];
+ 
+                         if (!writeSecondLayer)
+                         {
+@@ -1422,7 +1478,7 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
                      }
                      else
                      {
@@ -853,7 +1095,7 @@ index 2783cf32..0d3847b8 100644
  
                          if (!writeSecondLayer)
                          {
-@@ -1438,14 +1455,14 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
+@@ -1438,14 +1494,14 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
                  else
                  {
                      if (!prevIsShadowMaskOld)
@@ -871,7 +1113,7 @@ index 2783cf32..0d3847b8 100644
  #endif
                          : tileDepth < depth.x))
                          stencil = 0x1U;
-@@ -1454,10 +1471,10 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
+@@ -1454,10 +1510,10 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
                      {
                          if (!(equalDepthTest
  #ifdef WBuffer
@@ -884,7 +1126,7 @@ index 2783cf32..0d3847b8 100644
  #endif
                              : tileDepth < depth.y))
                              stencil |= 0x2U;
-@@ -1470,16 +1487,16 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
+@@ -1470,16 +1526,16 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
  
  void main()
  {
@@ -904,7 +1146,7 @@ index 2783cf32..0d3847b8 100644
          vec2 pos = (vec2(gl_GlobalInvocationID.xy) * scale) + ClearBitmapOffset;
          color = uvec2(texture(ClearBitmapColor, pos).r, 0U);
          depth = uvec2(texture(ClearBitmapDepth, pos).r, 0U);
-@@ -1495,16 +1512,16 @@ void main()
+@@ -1495,16 +1551,23 @@ void main()
      uint stencil = 0U;
      bool prevIsShadowMask = false;
  
@@ -921,15 +1163,22 @@ index 2783cf32..0d3847b8 100644
 -    ResultValue[ResultAttrStart+resultOffset] = attr.x;
 -    ResultValue[ResultAttrStart+resultOffset+FramebufferStride] = attr.y;
 +    ResultValue[ResultColorStart+uint(resultOffset)] = color.x;
-+    ResultValue[ResultColorStart+uint(resultOffset)+uint(FramebufferStride)] = color.y;
-+    ResultValue[ResultDepthStart+uint(resultOffset)] = depth.x;
-+    ResultValue[ResultDepthStart+uint(resultOffset)+uint(FramebufferStride)] = depth.y;
-+    ResultValue[ResultAttrStart+uint(resultOffset)] = attr.x;
-+    ResultValue[ResultAttrStart+uint(resultOffset)+uint(FramebufferStride)] = attr.y;
++    bool needDepthAttr = (DispCnt & 0xB0U) != 0U; // AA (1<<4), EdgeMarking (1<<5), Fog (1<<7)
++    if (needDepthAttr)
++    {
++        ResultValue[ResultDepthStart+uint(resultOffset)] = depth.x;
++        ResultValue[ResultAttrStart+uint(resultOffset)] = attr.x;
++        if ((DispCnt & (1U<<4)) != 0U)
++        {
++            ResultValue[ResultColorStart+uint(resultOffset)+uint(FramebufferStride)] = color.y;
++            ResultValue[ResultDepthStart+uint(resultOffset)+uint(FramebufferStride)] = depth.y;
++            ResultValue[ResultAttrStart+uint(resultOffset)+uint(FramebufferStride)] = attr.y;
++        }
++    }
  }
  
  )";
-@@ -1518,7 +1535,7 @@ layout (binding = 0, rgba8) writeonly uniform image2D FinalFB;
+@@ -1518,7 +1581,7 @@ layout (binding = 0, rgba8) writeonly uniform image2D FinalFB;
  
  uint BlendFog(uint color, uint depth)
  {
@@ -938,7 +1187,7 @@ index 2783cf32..0d3847b8 100644
  
      if (depth >= FogOffset)
      {
-@@ -1526,10 +1543,10 @@ uint BlendFog(uint color, uint depth)
+@@ -1526,10 +1589,10 @@ uint BlendFog(uint color, uint depth)
          depth = (depth >> 2) << FogShift;
  
          densityid = depth >> 17;
@@ -952,7 +1201,7 @@ index 2783cf32..0d3847b8 100644
          }
          else
          {
-@@ -1539,7 +1556,7 @@ uint BlendFog(uint color, uint depth)
+@@ -1539,7 +1602,7 @@ uint BlendFog(uint color, uint depth)
  
      uint density =
          ((ToonTable[densityid].g * (0x20000U-densityfrac)) +
@@ -961,7 +1210,7 @@ index 2783cf32..0d3847b8 100644
      density = min(density, 128U);
  
      uint colorRB = color & 0x3F003FU;
-@@ -1548,13 +1565,13 @@ uint BlendFog(uint color, uint depth)
+@@ -1548,13 +1611,13 @@ uint BlendFog(uint color, uint depth)
      uint fogRB = FogColor & 0x3F003FU;
      uint fogGA = (FogColor >> 8) & 0x1F003FU;
  
@@ -978,20 +1227,29 @@ index 2783cf32..0d3847b8 100644
          ? (bitfieldInsert(color, finalColorGA >> 16, 24, 8))
          : (finalColorRB | (finalColorGA << 8));
  }
-@@ -1564,9 +1581,9 @@ void main()
+@@ -1564,9 +1627,18 @@ void main()
      int srcX = int(gl_GlobalInvocationID.x);
      int resultOffset = int(srcX) + int(gl_GlobalInvocationID.y) * ScreenWidth;
  
 -    uvec2 color = uvec2(ResultValue[resultOffset+ResultColorStart], ResultValue[resultOffset+FramebufferStride+ResultColorStart]);
 -    uvec2 depth = uvec2(ResultValue[resultOffset+ResultDepthStart], ResultValue[resultOffset+FramebufferStride+ResultDepthStart]);
 -    uvec2 attr = uvec2(ResultValue[resultOffset+ResultAttrStart], ResultValue[resultOffset+FramebufferStride+ResultAttrStart]);
-+    uvec2 color = uvec2(ResultValue[resultOffset+int(ResultColorStart)], ResultValue[resultOffset+FramebufferStride+int(ResultColorStart)]);
-+    uvec2 depth = uvec2(ResultValue[resultOffset+int(ResultDepthStart)], ResultValue[resultOffset+FramebufferStride+int(ResultDepthStart)]);
-+    uvec2 attr = uvec2(ResultValue[resultOffset+int(ResultAttrStart)], ResultValue[resultOffset+FramebufferStride+int(ResultAttrStart)]);
++    uvec2 color = uvec2(ResultValue[resultOffset+int(ResultColorStart)], 0U);
++#if defined(AntiAliasing)
++    color.y = ResultValue[resultOffset+FramebufferStride+int(ResultColorStart)];
++#endif
++#if defined(EdgeMarking) || defined(Fog) || defined(AntiAliasing)
++    uvec2 depth = uvec2(ResultValue[resultOffset+int(ResultDepthStart)], 0U);
++    uvec2 attr = uvec2(ResultValue[resultOffset+int(ResultAttrStart)], 0U);
++#if defined(AntiAliasing)
++    depth.y = ResultValue[resultOffset+FramebufferStride+int(ResultDepthStart)];
++    attr.y = ResultValue[resultOffset+FramebufferStride+int(ResultAttrStart)];
++#endif
++#endif
  
  #ifdef EdgeMarking
      if ((attr.x & 0xFU) != 0U)
-@@ -1574,25 +1591,25 @@ void main()
+@@ -1574,25 +1646,25 @@ void main()
          uvec4 otherAttr = uvec4(ClearAttr);
          uvec4 otherDepth = uvec4(ClearDepth);
  
@@ -1028,7 +1286,7 @@ index 2783cf32..0d3847b8 100644
          }
  
          uint polyId = bitfieldExtract(attr.x, 24, 6);
-@@ -1618,7 +1635,7 @@ void main()
+@@ -1618,7 +1690,7 @@ void main()
          color.x = BlendFog(color.x, depth.x);
      }
  
@@ -1037,7 +1295,7 @@ index 2783cf32..0d3847b8 100644
      {
          color.y = BlendFog(color.y, depth.y);
      }
-@@ -1626,11 +1643,11 @@ void main()
+@@ -1626,11 +1698,11 @@ void main()
  
  #ifdef AntiAliasing
      // resolve anti-aliasing
@@ -1051,7 +1309,7 @@ index 2783cf32..0d3847b8 100644
          {
              uint topRB = color.x & 0x3F003FU;
              uint topG = color.x & 0x003F00U;
-@@ -1642,16 +1659,16 @@ void main()
+@@ -1642,16 +1714,16 @@ void main()
  
              coverage++;
  
@@ -1072,7 +1330,7 @@ index 2783cf32..0d3847b8 100644
  
              color.x = topRB | topG | (topA << 24);
          }
-@@ -1670,7 +1687,7 @@ void main()
+@@ -1670,7 +1742,7 @@ void main()
      //if ((gl_GlobalInvocationID.y % 8) == 7 || (gl_GlobalInvocationID.y % 8) == 7)
      //    color.x = 0x1F00001FU | 0x40000000U;
  
@@ -1461,6 +1719,30 @@ index 5fa2db82..328090a2 100644
  
      u16* AuxInputBuffer[2] {};
      u8 AuxUsageMask {};
+diff --git a/src/NonStupidBitfield.h b/src/NonStupidBitfield.h
+index d471f0af..233ffe91 100644
+--- a/src/NonStupidBitfield.h
++++ b/src/NonStupidBitfield.h
+@@ -200,6 +200,9 @@ struct NonStupidBitField
+ 
+     void SetRange(u32 startBit, u32 bitsCount)
+     {
++        if (bitsCount == 0)
++            return;
++
+         u32 startEntry = startBit >> 6;
+         u64 entriesCount = (((startBit + bitsCount + 0x3F) & ~0x3F) >> 6) - startEntry;
+ 
+@@ -221,6 +224,9 @@ struct NonStupidBitField
+ 
+     bool CheckRange(u32 startBit, u32 bitsCount)
+     {
++        if (bitsCount == 0)
++            return false;
++
+         u32 startEntry = startBit >> 6;
+         u64 entriesCount = (((startBit + bitsCount + 0x3F) & ~0x3F) >> 6) - startEntry;
+         u64 res = 0;
 diff --git a/src/OpenGLSupport.cpp b/src/OpenGLSupport.cpp
 index accc7355..5d21dd5d 100644
 --- a/src/OpenGLSupport.cpp
