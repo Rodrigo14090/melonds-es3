@@ -1,0 +1,2444 @@
+diff --git a/src/GPU2D_OpenGL.cpp b/src/GPU2D_OpenGL.cpp
+index b823658e..2463bdbc 100644
+--- a/src/GPU2D_OpenGL.cpp
++++ b/src/GPU2D_OpenGL.cpp
+@@ -38,6 +38,20 @@ using Platform::LogLevel;
+ 
+ 
+ 
++static inline u16 ConvertABGR1555ToRGBA5551(u16 value)
++{
++    return ((value & 0x001F) << 11) |
++           ((value & 0x03E0) << 1) |
++           ((value & 0x7C00) >> 9) |
++           (value >> 15);
++}
++
++static void ConvertPaletteABGR1555ToRGBA5551(u16* buf, size_t count)
++{
++    for (size_t i = 0; i < count; i++)
++        buf[i] = ConvertABGR1555ToRGBA5551(buf[i]);
++}
++
+ GLRenderer2D::GLRenderer2D(melonDS::GPU2D& gpu2D, GLRenderer& parent)
+     : Renderer2D(gpu2D), Parent(parent)
+ {
+@@ -94,7 +108,7 @@ bool GLRenderer2D::InitShaders()
+     glUniform1i(uniloc, 1);
+ 
+     uniloc = glGetUniformBlockIndex(LayerPreShader, "ubBGConfig");
+-    glUniformBlockBinding(LayerPreShader, uniloc, 20);
++    glUniformBlockBinding(LayerPreShader, uniloc, 1);
+ 
+     LayerPreCurBGULoc = glGetUniformLocation(LayerPreShader, "uCurBG");
+ 
+@@ -107,7 +121,7 @@ bool GLRenderer2D::InitShaders()
+     glUniform1i(uniloc, 1);
+ 
+     uniloc = glGetUniformBlockIndex(SpritePreShader, "ubSpriteConfig");
+-    glUniformBlockBinding(SpritePreShader, uniloc, 21);
++    glUniformBlockBinding(SpritePreShader, uniloc, 2);
+ 
+ 
+     glUseProgram(SpriteShader);
+@@ -120,9 +134,9 @@ bool GLRenderer2D::InitShaders()
+     glUniform1i(uniloc, 2);
+ 
+     uniloc = glGetUniformBlockIndex(SpriteShader, "ubSpriteConfig");
+-    glUniformBlockBinding(SpriteShader, uniloc, 21);
++    glUniformBlockBinding(SpriteShader, uniloc, 2);
+     uniloc = glGetUniformBlockIndex(SpriteShader, "ubSpriteScanlineConfig");
+-    glUniformBlockBinding(SpriteShader, uniloc, 24);
++    glUniformBlockBinding(SpriteShader, uniloc, 5);
+ 
+     SpriteRenderTransULoc = glGetUniformLocation(SpriteShader, "uRenderTransparent");
+ 
+@@ -147,11 +161,11 @@ bool GLRenderer2D::InitShaders()
+     glUniform1i(uniloc, 7);
+ 
+     uniloc = glGetUniformBlockIndex(CompositorShader, "ubBGConfig");
+-    glUniformBlockBinding(CompositorShader, uniloc, 20);
++    glUniformBlockBinding(CompositorShader, uniloc, 1);
+     uniloc = glGetUniformBlockIndex(CompositorShader, "ubScanlineConfig");
+-    glUniformBlockBinding(CompositorShader, uniloc, 22);
++    glUniformBlockBinding(CompositorShader, uniloc, 3);
+     uniloc = glGetUniformBlockIndex(CompositorShader, "ubCompositorConfig");
+-    glUniformBlockBinding(CompositorShader, uniloc, 23);
++    glUniformBlockBinding(CompositorShader, uniloc, 4);
+ 
+     CompositorScaleULoc = glGetUniformLocation(CompositorShader, "uScaleFactor");
+ 
+@@ -249,12 +263,12 @@ bool GLRenderer2D::Init()
+     glGenTextures(1, &PalTex_BG);
+     glBindTexture(GL_TEXTURE_2D, PalTex_BG);
+     glDefaultTexParams(GL_TEXTURE_2D);
+-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB5_A1, 256, 1+(4*16), 0, GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, nullptr);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB5_A1, 256, 1+(4*16), 0, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, nullptr);
+ 
+     glGenTextures(1, &PalTex_OBJ);
+     glBindTexture(GL_TEXTURE_2D, PalTex_OBJ);
+     glDefaultTexParams(GL_TEXTURE_2D);
+-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB5_A1, 256, 1+16, 0, GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, nullptr);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB5_A1, 256, 1+16, 0, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, nullptr);
+ 
+     // generate texture to hold pre-rendered BG layers
+ 
+@@ -272,6 +286,7 @@ bool GLRenderer2D::Init()
+         {1024, 1024, 2}
+     };
+ 
++    const GLenum attach0 = GL_COLOR_ATTACHMENT0;
+     int l = 0;
+     for (int j = 0; j < 8; j++)
+     {
+@@ -281,11 +296,11 @@ bool GLRenderer2D::Init()
+         {
+             glBindTexture(GL_TEXTURE_2D, AllBGLayerTex[l]);
+             glDefaultTexParams(GL_TEXTURE_2D);
+-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sz[0], sz[1], 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, sz[0], sz[1], 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+ 
+             glBindFramebuffer(GL_FRAMEBUFFER, AllBGLayerFB[l]);
+-            glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, AllBGLayerTex[l], 0);
+-            glDrawBuffer(GL_COLOR_ATTACHMENT0);
++            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, AllBGLayerTex[l], 0);
++            glDrawBuffers(1, &attach0);
+ 
+             l++;
+         }
+@@ -296,12 +311,12 @@ bool GLRenderer2D::Init()
+     glGenTextures(1, &SpriteTex);
+     glBindTexture(GL_TEXTURE_2D, SpriteTex);
+     glDefaultTexParams(GL_TEXTURE_2D);
+-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1024, 512, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1024, 512, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+ 
+     glGenFramebuffers(1, &SpriteFB);
+     glBindFramebuffer(GL_FRAMEBUFFER, SpriteFB);
+-    glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, SpriteTex, 0);
+-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, SpriteTex, 0);
++    glDrawBuffers(1, &attach0);
+ 
+     // generate texture to hold final (upscaled) sprites
+ 
+@@ -397,6 +412,9 @@ GLRenderer2D::~GLRenderer2D()
+     glDeleteBuffers(1, &ScanlineConfigUBO);
+     glDeleteBuffers(1, &SpriteScanlineConfigUBO);
+     glDeleteBuffers(1, &CompositorConfigUBO);
++
++    delete[] SpritePreVtxData;
++    delete[] SpriteVtxData;
+ }
+ 
+ void GLRenderer2D::Reset()
+@@ -458,13 +476,14 @@ void GLRenderer2D::SetScaleFactor(int scale)
+     ScreenW = 256 * scale;
+     ScreenH = 192 * scale;
+ 
++    const GLenum attach0 = GL_COLOR_ATTACHMENT0;
+     const GLenum fbassign2[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+ 
+     glUseProgram(CompositorShader);
+     glUniform1i(CompositorScaleULoc, ScaleFactor);
+ 
+     glBindTexture(GL_TEXTURE_2D_ARRAY, OBJLayerTex);
+-    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, ScreenW, ScreenH, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, ScreenW, ScreenH, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+ 
+     glBindTexture(GL_TEXTURE_2D, OBJDepthTex);
+     glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT16, ScreenW, ScreenH, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, nullptr);
+@@ -472,15 +491,15 @@ void GLRenderer2D::SetScaleFactor(int scale)
+     glBindFramebuffer(GL_FRAMEBUFFER, OBJLayerFB);
+     glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, OBJLayerTex, 0, 0);
+     glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, OBJLayerTex, 0, 1);
+-    glFramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, OBJDepthTex, 0);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, OBJDepthTex, 0);
+     glDrawBuffers(2, fbassign2);
+ 
+     glBindTexture(GL_TEXTURE_2D, OutputTex);
+-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ScreenW, ScreenH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ScreenW, ScreenH, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+ 
+     glBindFramebuffer(GL_FRAMEBUFFER, OutputFB);
+-    glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, OutputTex, 0);
+-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, OutputTex, 0);
++    glDrawBuffers(1, &attach0);
+ }
+ 
+ 
+@@ -732,8 +751,10 @@ void GLRenderer2D::UpdateAndRender(int line)
+             }
+         }
+ 
++        ConvertPaletteABGR1555ToRGBA5551(TempPalBuffer, 256 * (1 + (4*16)));
++
+         glBindTexture(GL_TEXTURE_2D, PalTex_BG);
+-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1+(4*16), GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV,
++        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1+(4*16), GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1,
+                         TempPalBuffer);
+     }
+ 
+@@ -751,7 +772,7 @@ void GLRenderer2D::UpdateAndRender(int line)
+         glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+         glDepthMask(GL_FALSE);
+ 
+-        glBindBufferBase(GL_UNIFORM_BUFFER, 20, LayerConfigUBO);
++        glBindBufferBase(GL_UNIFORM_BUFFER, 1, LayerConfigUBO);
+ 
+         glActiveTexture(GL_TEXTURE0);
+         glBindTexture(GL_TEXTURE_2D, VRAMTex_BG);
+@@ -786,9 +807,11 @@ void GLRenderer2D::UpdateAndRender(int line)
+             memcpy(&TempPalBuffer[256], pal, 256*16*2);
+         }
+ 
++        ConvertPaletteABGR1555ToRGBA5551(TempPalBuffer, 256 * (1 + 16));
++
+         glActiveTexture(GL_TEXTURE1);
+         glBindTexture(GL_TEXTURE_2D, PalTex_OBJ);
+-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1+16, GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, TempPalBuffer);
++        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1+16, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, TempPalBuffer);
+ 
+         PrerenderSprites();
+ 
+@@ -1579,7 +1602,7 @@ void GLRenderer2D::PrerenderSprites()
+     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+     glDepthMask(GL_FALSE);
+ 
+-    glBindBufferBase(GL_UNIFORM_BUFFER, 21, SpriteConfigUBO);
++    glBindBufferBase(GL_UNIFORM_BUFFER, 2, SpriteConfigUBO);
+ 
+     glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, SpriteFB);
+@@ -1624,8 +1647,8 @@ void GLRenderer2D::DoRenderSprites(int line)
+     glDisable(GL_STENCIL_TEST);
+     glDisable(GL_BLEND);
+ 
+-    glBindBufferBase(GL_UNIFORM_BUFFER, 21, SpriteConfigUBO);
+-    glBindBufferBase(GL_UNIFORM_BUFFER, 24, SpriteScanlineConfigUBO);
++    glBindBufferBase(GL_UNIFORM_BUFFER, 2, SpriteConfigUBO);
++    glBindBufferBase(GL_UNIFORM_BUFFER, 5, SpriteScanlineConfigUBO);
+ 
+     glBindBuffer(GL_UNIFORM_BUFFER, SpriteScanlineConfigUBO);
+     glBufferSubData(GL_UNIFORM_BUFFER,
+@@ -1654,7 +1677,7 @@ void GLRenderer2D::DoRenderSprites(int line)
+     // transparent pixels too, and priority is only checked against opaque pixels
+ 
+     glClearColor(0, 0, 0, 0);
+-    glClearDepth(1);
++    OpenGL::ClearDepth(1.0f);
+     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+     glColorMaski(1, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+     glDepthMask(GL_TRUE);
+@@ -1789,9 +1812,9 @@ void GLRenderer2D::RenderScreen(int ystart, int yend)
+ 
+     glUseProgram(CompositorShader);
+ 
+-    glBindBufferBase(GL_UNIFORM_BUFFER, 20, LayerConfigUBO);
+-    glBindBufferBase(GL_UNIFORM_BUFFER, 22, ScanlineConfigUBO);
+-    glBindBufferBase(GL_UNIFORM_BUFFER, 23, CompositorConfigUBO);
++    glBindBufferBase(GL_UNIFORM_BUFFER, 1, LayerConfigUBO);
++    glBindBufferBase(GL_UNIFORM_BUFFER, 3, ScanlineConfigUBO);
++    glBindBufferBase(GL_UNIFORM_BUFFER, 4, CompositorConfigUBO);
+ 
+     glBindBuffer(GL_UNIFORM_BUFFER, ScanlineConfigUBO);
+     glBufferSubData(GL_UNIFORM_BUFFER,
+diff --git a/src/GPU3D_Compute.cpp b/src/GPU3D_Compute.cpp
+index e3277496..47fe124d 100644
+--- a/src/GPU3D_Compute.cpp
++++ b/src/GPU3D_Compute.cpp
+@@ -41,7 +41,21 @@ bool ComputeRenderer3D::CompileShader(GLuint& shader, const std::string& source,
+ {
+     std::string shaderName;
+     std::string shaderSource;
+-    shaderSource += "#version 430 core\n";
++    if (OpenGL::IsGLES())
++    {
++        shaderSource += "#version 320 es\n";
++        shaderSource += "precision highp float;\n";
++        shaderSource += "precision highp int;\n";
++        shaderSource += "precision highp sampler2DArray;\n";
++        shaderSource += "precision highp usampler2D;\n";
++        shaderSource += "precision highp usampler2DArray;\n";
++        shaderSource += "precision highp image2D;\n";
++        shaderSource += "precision highp uimageBuffer;\n";
++    }
++    else
++    {
++        shaderSource += "#version 430 core\n";
++    }
+     for (const char* define : defines)
+     {
+         shaderSource += "#define ";
+@@ -251,6 +265,7 @@ bool ComputeRenderer3D::Init()
+ 
+ ComputeRenderer3D::~ComputeRenderer3D()
+ {
++    DeleteShaders();
+     Texcache.Reset();
+ 
+     glDeleteBuffers(1, &YSpanSetupMemory);
+@@ -1213,7 +1228,7 @@ void ComputeRenderer3D::RenderFrame()
+     
+     glUseProgram(ShaderFinalPass[finalPassShader]);
+     glDispatchCompute(ScreenWidth/32, ScreenHeight, 1);
+-    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
++    glMemoryBarrier(GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT);
+ 
+     glBindSampler(0, 0);
+     glBindSampler(1, 0);
+diff --git a/src/GPU3D_Compute_shaders.h b/src/GPU3D_Compute_shaders.h
+index 2783cf32..0d3847b8 100644
+--- a/src/GPU3D_Compute_shaders.h
++++ b/src/GPU3D_Compute_shaders.h
+@@ -106,12 +106,12 @@ int CalcYFactorX(XSpanSetup span, int x)
+     {
+         uint numLo = uint(x) * uint(span.W0);
+         uint numHi = 0U;
+-        numHi |= numLo >> (32U-YFactorShift);
++        numHi |= numLo >> (32-YFactorShift);
+         numLo <<= YFactorShift;
+ 
+         uint den = uint(x) * uint(span.W0) + uint(span.X1 - span.X0 - x) * uint(span.W1);
+ 
+-        if (den == 0)
++        if (den == 0U)
+             return 0;
+         else
+             return int(Div64_32_32(numHi, numLo, den));
+@@ -167,12 +167,12 @@ int CalcYFactorY(YSpanSetup span, int i)
+     */
+     uint numLo = uint(abs(i)) * uint(span.W0n);
+     uint numHi = 0U;
+-    numHi |= numLo >> (32U-YFactorShift);
++    numHi |= numLo >> (32-YFactorShift);
+     numLo <<= YFactorShift;
+ 
+-    uint den = uint(abs(i)) * uint(span.W0d) + uint(abs(span.I1 - span.I0 - i)) * span.W1d;
++    uint den = uint(abs(i)) * uint(span.W0d) + uint(abs(span.I1 - span.I0 - i)) * uint(span.W1d);
+ 
+-    if (den == 0)
++    if (den == 0U)
+     {
+         return 0;
+     }
+@@ -271,7 +271,9 @@ const std::string BinningBuffer{R"(
+ 
+ layout (std430, binding = 6) buffer BinResultBuffer
+ {
+-    uvec4 VariantWorkCount[MaxVariants];
++    // Flat uint array instead of uvec4[MaxVariants] (same std430 layout);
++    // some Mali drivers misplace atomics on a single component of a uvec4 array element.
++    uint VariantWorkCountFlat[MaxVariants*4];
+     uint SortedWorkOffset[MaxVariants];
+ 
+     uvec4 SortWorkWorkCount;
+@@ -282,6 +284,11 @@ layout (std430, binding = 6) buffer BinResultBuffer
+     //uint WorkOffsets[TilesPerLine*TileLines*BinStride];
+ };
+ 
++#define VariantCountX(i) VariantWorkCountFlat[uint(i)*4u]
++#define VariantCountY(i) VariantWorkCountFlat[uint(i)*4u + 1u]
++#define VariantCountZ(i) VariantWorkCountFlat[uint(i)*4u + 2u]
++#define VariantCountW(i) VariantWorkCountFlat[uint(i)*4u + 3u]
++
+ const int BinningCoarseMaskStart = 0;
+ const int BinningMaskStart = BinningCoarseMaskStart+TilesPerLine*TileLines*CoarseBinStride;
+ const int BinningWorkOffsetsStart = BinningMaskStart+TilesPerLine*TileLines*BinStride;
+@@ -305,8 +312,8 @@ layout (std430, binding = 7) buffer WorkDescBuffer
+     uvec2 WorkDescs[];
+ };
+ 
+-const uint WorkDescsUnsortedStart = 0;
+-const uint WorkDescsSortedStart = WorkDescsUnsortedStart+MaxWorkTiles;
++const uint WorkDescsUnsortedStart = 0u;
++const uint WorkDescsSortedStart = WorkDescsUnsortedStart+uint(MaxWorkTiles);
+ 
+ )"};
+ 
+@@ -332,9 +339,9 @@ layout (std430, binding = 5) buffer ResultBuffer
+     uint ResultValue[];
+ };
+ 
+-const uint ResultColorStart = 0;
+-const uint ResultDepthStart = ResultColorStart+ScreenWidth*ScreenHeight*2;
+-const uint ResultAttrStart = ResultDepthStart+ScreenWidth*ScreenHeight*2;
++const uint ResultColorStart = 0u;
++const uint ResultDepthStart = ResultColorStart+uint(ScreenWidth)*uint(ScreenHeight)*2u;
++const uint ResultAttrStart = ResultDepthStart+uint(ScreenWidth)*uint(ScreenHeight)*2u;
+ )"};
+ 
+ const char* Common = R"(
+@@ -388,18 +395,18 @@ uint Umulh(uint a, uint b)
+ }
+ 
+ const uint startTable[256] = uint[256](
+-    254, 252, 250, 248, 246, 244, 242, 240, 238, 236, 234, 233, 231, 229, 227, 225, 224, 222, 220, 218, 217, 215, 213, 212, 210, 208, 207, 205, 203, 202, 200, 199, 197, 195, 194, 192, 191, 189, 188, 186, 185, 183, 182, 180, 179, 178, 176, 175, 173, 172, 170, 169, 168, 166, 165, 164, 162, 161, 160, 158, 
+-157, 156, 154, 153, 152, 151, 149, 148, 147, 146, 144, 143, 142, 141, 139, 138, 137, 136, 135, 134, 132, 131, 130, 129, 128, 127, 126, 125, 123, 122, 121, 120, 119, 118, 117, 116, 115, 114, 113, 112, 111, 110, 109, 108, 107, 106, 105, 104, 103, 102, 101, 100, 99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 89, 88, 88, 87, 86, 85, 84, 83, 82, 81, 80, 80, 79, 78, 77, 76, 75, 74, 74, 73, 72, 71, 70, 70, 69, 68, 67, 66, 66, 65, 64, 63, 62, 62, 61, 60, 59, 59, 58, 57, 56, 56, 55, 54, 53, 53, 52, 51, 50, 50, 49, 48, 48, 47, 46, 46, 45, 44, 43, 43, 42, 41, 41, 40, 39, 39, 38, 37, 37, 36, 35, 35, 34, 33, 33, 32, 32, 31, 30, 30, 29, 28, 28, 27, 27, 26, 25, 25, 24, 24, 23, 22, 22, 21, 21, 20, 19, 19, 18, 18, 17, 17, 16, 15, 15, 14, 14, 13, 13, 12, 12, 11, 10, 10, 9, 9, 8, 8, 7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0
++    254U, 252U, 250U, 248U, 246U, 244U, 242U, 240U, 238U, 236U, 234U, 233U, 231U, 229U, 227U, 225U, 224U, 222U, 220U, 218U, 217U, 215U, 213U, 212U, 210U, 208U, 207U, 205U, 203U, 202U, 200U, 199U, 197U, 195U, 194U, 192U, 191U, 189U, 188U, 186U, 185U, 183U, 182U, 180U, 179U, 178U, 176U, 175U, 173U, 172U, 170U, 169U, 168U, 166U, 165U, 164U, 162U, 161U, 160U, 158U,
++    157U, 156U, 154U, 153U, 152U, 151U, 149U, 148U, 147U, 146U, 144U, 143U, 142U, 141U, 139U, 138U, 137U, 136U, 135U, 134U, 132U, 131U, 130U, 129U, 128U, 127U, 126U, 125U, 123U, 122U, 121U, 120U, 119U, 118U, 117U, 116U, 115U, 114U, 113U, 112U, 111U, 110U, 109U, 108U, 107U, 106U, 105U, 104U, 103U, 102U, 101U, 100U, 99U, 98U, 97U, 96U, 95U, 94U, 93U, 92U, 91U, 90U, 89U, 88U, 88U, 87U, 86U, 85U, 84U, 83U, 82U, 81U, 80U, 80U, 79U, 78U, 77U, 76U, 75U, 74U, 74U, 73U, 72U, 71U, 70U, 70U, 69U, 68U, 67U, 66U, 66U, 65U, 64U, 63U, 62U, 62U, 61U, 60U, 59U, 59U, 58U, 57U, 56U, 56U, 55U, 54U, 53U, 53U, 52U, 51U, 50U, 50U, 49U, 48U, 48U, 47U, 46U, 46U, 45U, 44U, 43U, 43U, 42U, 41U, 41U, 40U, 39U, 39U, 38U, 37U, 37U, 36U, 35U, 35U, 34U, 33U, 33U, 32U, 32U, 31U, 30U, 30U, 29U, 28U, 28U, 27U, 27U, 26U, 25U, 25U, 24U, 24U, 23U, 22U, 22U, 21U, 21U, 20U, 19U, 19U, 18U, 18U, 17U, 17U, 16U, 15U, 15U, 14U, 14U, 13U, 13U, 12U, 12U, 11U, 10U, 10U, 9U, 9U, 8U, 8U, 7U, 7U, 6U, 6U, 5U, 5U, 4U, 4U, 3U, 3U, 2U, 2U, 1U, 1U, 0U, 0U
+ );
+ 
+ uint Div(uint x, uint y, out uint r)
+ {
+     // https://www.microsoft.com/en-us/research/publication/software-integer-division/
+-    uint k = 31 - findMSB(y);
+-    uint ty = (y << k) >> (32 - 9);
+-    uint t = startTable[ty - 256] + 256;
+-    uint z = (t << (32 - 9)) >> (32 - k - 1);
+-    uint my = 0 - y;
++    uint k = uint(31 - findMSB(y));
++    uint ty = (y << k) >> (32U - 9U);
++    uint t = startTable[ty - 256U] + 256U;
++    uint z = (t << (32U - 9U)) >> (32U - k - 1U);
++    uint my = 0U - y;
+ 
+     z += Umulh(z, my * z);
+     z += Umulh(z, my * z);
+@@ -409,11 +416,11 @@ uint Div(uint x, uint y, out uint r)
+     if(r >= y)
+     {
+         r = r - y;
+-        q = q + 1;
++        q = q + 1U;
+         if(r >= y)
+         {
+             r = r - y;
+-            q = q + 1;
++            q = q + 1U;
+         }
+     }
+ 
+@@ -438,7 +445,7 @@ uint Div64_32_32(uint numHi, uint numLo, uint den)
+     // We also shift numer by the same amount. This cannot overflow because numHi < den.
+     // The expression (-shift & 63) is the same as (64 - shift), except it avoids the UB of shifting
+     // by 64. (it's also UB in GLSL!!!!)
+-    uint shift = 31 - findMSB(den);
++    uint shift = uint(31 - findMSB(den));
+     den <<= shift;
+     numHi <<= shift;
+     numHi |= (numLo >> (-shift & 31U)) & uint(-int(shift) >> 31);
+@@ -458,7 +465,7 @@ uint Div64_32_32(uint numHi, uint numLo, uint den)
+     uint qhat = Div(numHi, den1, rhat);
+     uint c1 = qhat * den0;
+     uint c2 = rhat * b + num1;
+-    if (c1 > c2) qhat -= (c1 - c2 > den) ? 2 : 1;
++    if (c1 > c2) qhat -= (c1 - c2 > den) ? 2U : 1U;
+     uint q1 = qhat & 0xFFFFU;
+ 
+     // Compute the true (partial) remainder.
+@@ -469,7 +476,7 @@ uint Div64_32_32(uint numHi, uint numLo, uint den)
+     qhat = Div(rem, den1, rhat);
+     c1 = qhat * den0;
+     c2 = rhat * b + num0;
+-    if (c1 > c2) qhat -= (c1 - c2 > den) ? 2 : 1;
++    if (c1 > c2) qhat -= (c1 - c2 > den) ? 2U : 1U;
+ 
+     return bitfieldInsert(qhat, q1, 16, 16);
+ }
+@@ -516,7 +523,7 @@ int InterpolateAttrLinear(int y0, int y1, int i, int irecip, int idiff)
+         uint offset = uint(idiff-i);
+ #endif
+         umulExtended(uint(y0-y1)*offset, uint(irecip), mulHi, mulLo);
+-        mulLo = uaddCarry(mulLo, 3<<24, carry);
++        mulLo = uaddCarry(mulLo, 3U<<24, carry);
+         mulHi += carry;
+         return y1 + int((mulLo >> 30) | (mulHi << (32 - 30)));
+         //return y1 + int(((int64_t(y0-y1) * int64_t(offset) * int64_t(irecip)) + int64_t(3<<24)) >> 30);
+@@ -526,7 +533,7 @@ int InterpolateAttrLinear(int y0, int y1, int i, int irecip, int idiff)
+ uint InterpolateZZBuffer(int z0, int z1, int i, int irecip, int idiff)
+ {
+     if (z0 == z1)
+-        return z0;
++        return uint(z0);
+ 
+     uint base, disp, factor;
+     if (z0 < z1)
+@@ -545,7 +552,7 @@ uint InterpolateZZBuffer(int z0, int z1, int i, int irecip, int idiff)
+ #ifdef InterpSpans
+     int shiftl = 0;
+     const int shiftr = 22;
+-    if (disp > 0x3FF)
++    if (disp > 0x3FFU)
+     {
+         shiftl = findMSB(disp) - 9;
+         disp >>= shiftl;
+@@ -557,7 +564,7 @@ uint InterpolateZZBuffer(int z0, int z1, int i, int irecip, int idiff)
+ #endif
+     uint mulLo, mulHi;
+ 
+-    umulExtended(disp * factor, abs(irecip) >> 8, mulHi, mulLo);
++    umulExtended(disp * factor, uint(abs(irecip)) >> 8, mulHi, mulLo);
+ 
+     return base + (((mulLo >> shiftr) | (mulHi << (32 - shiftr))) << shiftl);
+ /*
+@@ -597,29 +604,29 @@ uint InterpolateZZBuffer(int z0, int z1, int i, int irecip, int idiff)
+ uint InterpolateZWBuffer(int z0, int z1, int ifactor)
+ {
+     if (z0 == z1)
+-        return z0;
++        return uint(z0);
+ 
+ #ifdef Rasterise
+     // since the precision along x spans is only 8 bit the result will always fit in 32-bit
+     if (z0 < z1)
+     {
+-        return uint(z0) + (((z1-z0) * ifactor) >> YFactorShift);
++        return uint(z0) + uint(((z1-z0) * ifactor) >> YFactorShift);
+     }
+     else
+     {
+-        return uint(z1) + (((z0-z1) * ((1<<YFactorShift)-ifactor)) >> YFactorShift);
++        return uint(z1) + uint(((z0-z1) * ((1<<YFactorShift)-ifactor)) >> YFactorShift);
+     }
+ #else
+     uint mulLo, mulHi;
+     if (z0 < z1)
+     {
+-        umulExtended(z1-z0, ifactor, mulHi, mulLo);
++        umulExtended(uint(z1-z0), uint(ifactor), mulHi, mulLo);
+         // 64-bit shift
+         return uint(z0) + ((mulLo >> YFactorShift) | (mulHi << (32-YFactorShift)));
+     }
+     else
+     {
+-        umulExtended(z0-z1, (1<<YFactorShift)-ifactor, mulHi, mulLo);
++        umulExtended(uint(z0-z1), uint((1<<YFactorShift)-ifactor), mulHi, mulLo);
+         return uint(z1) + ((mulLo >> YFactorShift) | (mulHi << (32-YFactorShift)));
+     }
+ #endif
+@@ -642,7 +649,7 @@ const std::string InterpSpans =
+     YSpanSetupBuffer + R"(
+ layout (local_size_x = 32) in;
+ 
+-layout (binding = 0, rgba16ui) uniform readonly uimageBuffer SetupIndices;
++layout (binding = 0, rgba16ui) uniform readonly highp uimageBuffer SetupIndices;
+ 
+ void main()
+ {
+@@ -716,7 +723,7 @@ void main()
+         xspan.InsideEnd = xspan.X1;
+ 
+     bool isShadowMask = ((polygon.Attr & 0x3F000030U) == 0x00000030U);
+-    bool fillAllEdges = polyalpha < 31 || (DispCnt & (3U<<4)) != 0U;
++    bool fillAllEdges = polyalpha < 31U || (DispCnt & (3U<<4)) != 0U;
+ 
+     if (fillAllEdges || spanL.X1 < spanL.X0 || spanL.Increment <= 0x40000)
+         xspan.Flags |= XSpanSetup_FillLeft;
+@@ -841,7 +848,10 @@ layout (local_size_x = 32) in;
+ 
+ void main()
+ {
+-    VariantWorkCount[gl_GlobalInvocationID.x] = uvec4(1, 1, 0, 0);
++    VariantCountX(gl_GlobalInvocationID.x) = 1u;
++    VariantCountY(gl_GlobalInvocationID.x) = 1u;
++    VariantCountZ(gl_GlobalInvocationID.x) = 0u;
++    VariantCountW(gl_GlobalInvocationID.x) = 0u;
+ }
+ 
+ )";
+@@ -852,8 +862,8 @@ layout (local_size_x = ClearCoarseBinMaskLocalSize) in;
+ 
+ void main()
+ {
+-    BinningMaskAndOffset[BinningCoarseMaskStart + gl_GlobalInvocationID.x*CoarseBinStride+0] = 0;
+-    BinningMaskAndOffset[BinningCoarseMaskStart + gl_GlobalInvocationID.x*CoarseBinStride+1] = 0;
++    BinningMaskAndOffset[BinningCoarseMaskStart + int(gl_GlobalInvocationID.x)*CoarseBinStride+0] = 0u;
++    BinningMaskAndOffset[BinningCoarseMaskStart + int(gl_GlobalInvocationID.x)*CoarseBinStride+1] = 0u;
+ }
+ 
+ )";
+@@ -945,9 +955,10 @@ void main()
+     ivec2 coarseBotRight = coarseTopLeft + ivec2(CoarseTileW-1, CoarseTileH-1);
+ 
+     bool binned = false;
+-    if (polygonIdx < NumPolygons)
++    if (uint(polygonIdx) < NumPolygons)
+     {
+-        binned = BinPolygon(Polygons[polygonIdx], coarseTopLeft, coarseBotRight);
++        Polygon polygon = Polygons[polygonIdx];
++        binned = BinPolygon(polygon, coarseTopLeft, coarseBotRight);
+     }
+ 
+ #if 0
+@@ -972,7 +983,8 @@ void main()
+ 
+         int polygonIdx = groupIdx * 32 + bit;
+ 
+-        if (BinPolygon(Polygons[polygonIdx], fineTileTopLeft, fineTileBotRight))
++        Polygon polygon = Polygons[polygonIdx];
++        if (BinPolygon(polygon, fineTileTopLeft, fineTileBotRight))
+             binnedMask |= 1U << bit;
+     }
+ 
+@@ -985,10 +997,10 @@ void main()
+ 
+     if (binnedMask != 0U)
+     {
+-        uint workOffset = atomicAdd(VariantWorkCount[0].w, uint(bitCount(binnedMask)));
++        uint workOffset = atomicAdd(VariantCountW(0), uint(bitCount(binnedMask)));
+         BinningMaskAndOffset[BinningWorkOffsetsStart + linearTile * BinStride + groupIdx] = workOffset;
+ 
+-        uint tilePositionCombined = bitfieldInsert(fineTileTopLeft.x, fineTileTopLeft.y, 16, 16);
++        uint tilePositionCombined = uint(bitfieldInsert(fineTileTopLeft.x, fineTileTopLeft.y, 16, 16));
+ 
+         int idx = 0;
+         while (binnedMask != 0U)
+@@ -999,8 +1011,8 @@ void main()
+             int polygonIdx = groupIdx * 32 + bit;
+             int variantIdx = Polygons[polygonIdx].Variant;
+ 
+-            int inVariantOffset = int(atomicAdd(VariantWorkCount[variantIdx].z, 1));
+-            WorkDescs[WorkDescsUnsortedStart + workOffset + idx] = uvec2(tilePositionCombined, bitfieldInsert(polygonIdx, inVariantOffset, 11, 21));
++            int inVariantOffset = int(atomicAdd(VariantCountZ(variantIdx), 1u));
++            WorkDescs[WorkDescsUnsortedStart + workOffset + uint(idx)] = uvec2(tilePositionCombined, uint(bitfieldInsert(polygonIdx, inVariantOffset, 11, 21)));
+ 
+             idx++;
+         }
+@@ -1016,14 +1028,19 @@ layout (local_size_x = 32) in;
+ 
+ void main()
+ {
+-    if (gl_GlobalInvocationID.x < NumVariants)
++    if (gl_GlobalInvocationID.x == 0u && NumVariants > 0u)
+     {
+-        if (gl_GlobalInvocationID.x == 0)
++        // a bit of a cheat putting this here, but this shader won't run that often
++        SortWorkWorkCount = uvec4((VariantCountW(0) + 31u) / 32u, 1u, 1u, 0u);
++
++        // running sum instead of an atomic on VariantWorkCount[1].w, avoiding Mali uvec4 atomic bug
++        uint sum = 0u;
++        for (uint i = 0u; i < NumVariants; i++)
+         {
+-            // a bit of a cheat putting this here, but this shader won't run that often
+-            SortWorkWorkCount = uvec4((VariantWorkCount[0].w + 31) / 32, 1, 1, 0);
++            SortedWorkOffset[i] = sum;
++            sum += VariantCountZ(i);
+         }
+-        SortedWorkOffset[gl_GlobalInvocationID.x] = atomicAdd(VariantWorkCount[1].w, VariantWorkCount[gl_GlobalInvocationID.x].z);
++        VariantCountW(1) = sum;
+     }
+ }
+ 
+@@ -1039,7 +1056,7 @@ layout (local_size_x = 32) in;
+ 
+ void main()
+ {
+-    if (gl_GlobalInvocationID.x < VariantWorkCount[0].w)
++    if (gl_GlobalInvocationID.x < VariantCountW(0))
+     {
+         uvec2 workDesc = WorkDescs[WorkDescsUnsortedStart + gl_GlobalInvocationID.x];
+         int inVariantOffset = int(bitfieldExtract(workDesc.y, 11, 21));
+@@ -1047,7 +1064,7 @@ void main()
+         int variantIdx = Polygons[polygonIdx].Variant;
+ 
+         int sortedIndex = int(SortedWorkOffset[variantIdx]) + inVariantOffset;
+-        WorkDescs[WorkDescsSortedStart + sortedIndex] = uvec2(workDesc.x, bitfieldInsert(workDesc.y, gl_GlobalInvocationID.x, 11, 21));
++        WorkDescs[WorkDescsSortedStart + uint(sortedIndex)] = uvec2(workDesc.x, bitfieldInsert(workDesc.y, gl_GlobalInvocationID.x, 11, 21));
+     }
+ }
+ 
+@@ -1075,7 +1092,7 @@ void main()
+ {
+     uvec2 workDesc = WorkDescs[WorkDescsSortedStart + SortedWorkOffset[CurVariant] + gl_WorkGroupID.z];
+     Polygon polygon = Polygons[bitfieldExtract(workDesc.y, 0, 11)];
+-    ivec2 position = ivec2(bitfieldExtract(workDesc.x, 0, 16), bitfieldExtract(workDesc.x, 16, 16)) + ivec2(gl_LocalInvocationID.xy);
++    ivec2 position = ivec2(int(bitfieldExtract(workDesc.x, 0, 16)), int(bitfieldExtract(workDesc.x, 16, 16))) + ivec2(gl_LocalInvocationID.xy);
+     int tileOffset = int(bitfieldExtract(workDesc.y, 11, 21)) * TileSize * TileSize + TileSize * int(gl_LocalInvocationID.y) + int(gl_LocalInvocationID.x);
+ 
+     uint color = 0U;
+@@ -1092,7 +1109,7 @@ void main()
+                 || (insideRightEdge && (xspan.Flags & XSpanSetup_FillRight) != 0U)
+                 || (insidePolygonInside && (xspan.Flags & XSpanSetup_FillInside) != 0U)))
+         {
+-            uint attr = 0;
++            uint attr = 0U;
+             if (position.y == polygon.YTop)
+                 attr |= 0x4U;
+             else if (position.y == polygon.YBot - 1)
+@@ -1130,7 +1147,7 @@ void main()
+ 
+             if (xspan.X0 == xspan.X1)
+             {
+-                z = xspan.Z0;
++                z = uint(xspan.Z0);
+                 u = xspan.TexcoordU0;
+                 v = xspan.TexcoordV0;
+                 vr = xspan.ColorR0;
+@@ -1189,11 +1206,11 @@ void main()
+ #endif
+ 
+ #ifdef NoTexture
+-            a = int(polyalpha);
++            a = polyalpha;
+ #endif
+-            r = vr;
+-            g = vg;
+-            b = vb;
++            r = uint(vr);
++            g = uint(vg);
++            b = uint(vb);
+ 
+ #ifdef UseTexture
+             vec2 uvf = vec2(ivec2(u, v)) * vec2(1.0 / 16.0) * InvTextureSize;
+@@ -1205,48 +1222,48 @@ void main()
+             {
+                 uvf.y += CaptureYOffset;
+                 if (TexIsCapture == 1)
+-                    texcolor = uvec4(texture(Capture128Texture, vec3(uvf, polygon.TextureLayer)) * vec4(63,63,63,31));
++                    texcolor = uvec4(texture(Capture128Texture, vec3(uvf, polygon.TextureLayer)) * vec4(63.0,63.0,63.0,31.0));
+                 else
+-                    texcolor = uvec4(texture(Capture256Texture, vec3(uvf, polygon.TextureLayer)) * vec4(63,63,63,31));
++                    texcolor = uvec4(texture(Capture256Texture, vec3(uvf, polygon.TextureLayer)) * vec4(63.0,63.0,63.0,31.0));
+             }
+             else
+                 texcolor = texture(CurrentTexture, vec3(uvf, polygon.TextureLayer));
+ 
+ #ifdef Decal
+-            if (texcolor.a == 31)
++            if (texcolor.a == 31U)
+             {
+-                r = int(texcolor.r);
+-                g = int(texcolor.g);
+-                b = int(texcolor.b);
++                r = texcolor.r;
++                g = texcolor.g;
++                b = texcolor.b;
+             }
+-            else if (texcolor.a > 0)
++            else if (texcolor.a > 0U)
+             {
+-                r = int((texcolor.r * texcolor.a) + (vr * (31-texcolor.a))) >> 5;
+-                g = int((texcolor.g * texcolor.a) + (vg * (31-texcolor.a))) >> 5;
+-                b = int((texcolor.b * texcolor.a) + (vb * (31-texcolor.a))) >> 5;
++                r = ((texcolor.r * texcolor.a) + (uint(vr) * (31U-texcolor.a))) >> 5;
++                g = ((texcolor.g * texcolor.a) + (uint(vg) * (31U-texcolor.a))) >> 5;
++                b = ((texcolor.b * texcolor.a) + (uint(vb) * (31U-texcolor.a))) >> 5;
+             }
+-            a = int(polyalpha);
++            a = polyalpha;
+ #endif
+ #if defined(Modulate) || defined(Toon) || defined(Highlight)
+-            r = int((texcolor.r+1) * (vr+1) - 1) >> 6;
+-            g = int((texcolor.g+1) * (vg+1) - 1) >> 6;
+-            b = int((texcolor.b+1) * (vb+1) - 1) >> 6;
+-            a = int((texcolor.a+1) * (polyalpha+1) - 1) >> 5;
++            r = ((texcolor.r+1U) * (uint(vr)+1U) - 1U) >> 6;
++            g = ((texcolor.g+1U) * (uint(vg)+1U) - 1U) >> 6;
++            b = ((texcolor.b+1U) * (uint(vb)+1U) - 1U) >> 6;
++            a = ((texcolor.a+1U) * (polyalpha+1U) - 1U) >> 5;
+ #endif
+ #endif
+ 
+ #ifdef Highlight
+             uint tooncolor = ToonTable[vr >> 1].r;
+ 
+-            r = min(r + int(bitfieldExtract(tooncolor, 0, 8)), 63);
+-            g = min(g + int(bitfieldExtract(tooncolor, 8, 8)), 63);
+-            b = min(b + int(bitfieldExtract(tooncolor, 16, 8)), 63);
++            r = min(r + bitfieldExtract(tooncolor, 0, 8), 63U);
++            g = min(g + bitfieldExtract(tooncolor, 8, 8), 63U);
++            b = min(b + bitfieldExtract(tooncolor, 16, 8), 63U);
+ #endif
+ 
+-            if (polyalpha == 0)
+-                a = 31;
++            if (polyalpha == 0U)
++                a = 31U;
+ 
+-            if (a > AlphaRef)
++            if (a > uint(AlphaRef))
+             {
+                 color = r | (g << 8) | (b << 16) | (a << 24);
+ 
+@@ -1254,7 +1271,7 @@ void main()
+                 AttrTiles[tileOffset] = attr;
+             }
+ #else
+-            color = 0xFFFFFFFF; // doesn't really matter as long as it's not 0
++            color = 0xFFFFFFFFU; // doesn't really matter as long as it's not 0
+             DepthTiles[tileOffset] = z;
+ #endif
+         }
+@@ -1288,7 +1305,7 @@ void PlotTranslucent(inout uint color, inout uint depth, inout uint attr, bool i
+         if (writeDepth)
+             depth = tileDepth;
+ 
+-        if ((attr & (1U<<15)) == 0)
++        if ((attr & (1U<<15)) == 0U)
+             blendAttr &= ~(1U<<15);
+         attr = blendAttr;
+ 
+@@ -1298,11 +1315,11 @@ void PlotTranslucent(inout uint color, inout uint depth, inout uint attr, bool i
+         uint dstG = color & 0x003F00U;
+         uint dstA = color & 0x1F000000U;
+ 
+-        uint alpha = (srcA >> 24) + 1;
+-        if (dstA != 0)
++        uint alpha = (srcA >> 24) + 1U;
++        if (dstA != 0U)
+         {
+-            srcRB = ((srcRB * alpha) + (dstRB * (32-alpha))) >> 5;
+-            srcG = ((srcG * alpha) + (dstG * (32-alpha))) >> 5;
++            srcRB = ((srcRB * alpha) + (dstRB * (32U-alpha))) >> 5;
++            srcG = ((srcG * alpha) + (dstG * (32U-alpha))) >> 5;
+         }
+ 
+         color = (srcRB & 0x3F003FU) | (srcG & 0x003F00U) | max(dstA, srcA);
+@@ -1317,24 +1334,24 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
+ 
+     while (coarseMask != 0U)
+     {
+-        uint coarseBit = findLSB(coarseMask);
++        uint coarseBit = uint(findLSB(coarseMask));
+         coarseMask &= ~(1U << coarseBit);
+ 
+-        uint tileOffset = linearTile * BinStride + coarseBit + coarseOffset;
++        uint tileOffset = uint(linearTile) * uint(BinStride) + coarseBit + coarseOffset;
+ 
+-        uint fineMask = BinningMaskAndOffset[BinningMaskStart + tileOffset];
+-        uint workIdx = BinningMaskAndOffset[BinningWorkOffsetsStart + tileOffset];
++        uint fineMask = BinningMaskAndOffset[BinningMaskStart + int(tileOffset)];
++        uint workIdx = BinningMaskAndOffset[BinningWorkOffsetsStart + int(tileOffset)];
+ 
+         while (fineMask != 0U)
+         {
+-            uint fineIdx = findLSB(fineMask);
++            uint fineIdx = uint(findLSB(fineMask));
+             fineMask &= ~(1U << fineIdx);
+ 
+-            uint pixelindex = tileInnerOffset + workIdx * TileSize * TileSize;
++            uint pixelindex = uint(tileInnerOffset) + workIdx * uint(TileSize) * uint(TileSize);
+             uint tileColor = ColorTiles[pixelindex];
+             workIdx++;
+ 
+-            uint polygonIdx = fineIdx + (coarseBit + coarseOffset) * 32;
++            uint polygonIdx = fineIdx + (coarseBit + coarseOffset) * 32U;
+ 
+             if (tileColor != 0U)
+             {
+@@ -1370,10 +1387,10 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
+                     uint dstDepth = writeSecondLayer ? depth.y : depth.x;
+                     if (!(equalDepthTest
+ #ifdef WBuffer
+-                        ? dstDepth - tileDepth + 0xFFU <= 0x1FE
++                        ? dstDepth - tileDepth + 0xFFU <= 0x1FEU
+ #endif
+ #ifdef ZBuffer
+-                        ? dstDepth - tileDepth + 0x200 <= 0x400
++                        ? dstDepth - tileDepth + 0x200U <= 0x400U
+ #endif
+                         : tileDepth < dstDepth))
+                     {
+@@ -1384,10 +1401,10 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
+                         dstattr = attr.y;
+                         if (!(equalDepthTest
+ #ifdef WBuffer
+-                            ? depth.y - tileDepth + 0xFFU <= 0x1FE
++                            ? depth.y - tileDepth + 0xFFU <= 0x1FEU
+ #endif
+ #ifdef ZBuffer
+-                            ? depth.y - tileDepth + 0x200 <= 0x400
++                            ? depth.y - tileDepth + 0x200U <= 0x400U
+ #endif
+                             : tileDepth < depth.y))
+                             continue;
+@@ -1422,7 +1439,7 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
+                     }
+                     else
+                     {
+-                        bool writeDepth = (polygonAttr & (1U<<11)) != 0;
++                        bool writeDepth = (polygonAttr & (1U<<11)) != 0U;
+ 
+                         if (!writeSecondLayer)
+                         {
+@@ -1438,14 +1455,14 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
+                 else
+                 {
+                     if (!prevIsShadowMaskOld)
+-                        stencil = 0;
++                        stencil = 0U;
+ 
+                     if (!(equalDepthTest
+ #ifdef WBuffer
+-                        ? depth.x - tileDepth + 0xFFU <= 0x1FE
++                        ? depth.x - tileDepth + 0xFFU <= 0x1FEU
+ #endif
+ #ifdef ZBuffer
+-                        ? depth.x - tileDepth + 0x200 <= 0x400
++                        ? depth.x - tileDepth + 0x200U <= 0x400U
+ #endif
+                         : tileDepth < depth.x))
+                         stencil = 0x1U;
+@@ -1454,10 +1471,10 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
+                     {
+                         if (!(equalDepthTest
+ #ifdef WBuffer
+-                            ? depth.y - tileDepth + 0xFFU <= 0x1FE
++                            ? depth.y - tileDepth + 0xFFU <= 0x1FEU
+ #endif
+ #ifdef ZBuffer
+-                            ? depth.y - tileDepth + 0x200 <= 0x400
++                            ? depth.y - tileDepth + 0x200U <= 0x400U
+ #endif
+                             : tileDepth < depth.y))
+                             stencil |= 0x2U;
+@@ -1470,16 +1487,16 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
+ 
+ void main()
+ {
+-    int linearTile = int(gl_WorkGroupID.x + (gl_WorkGroupID.y * TilesPerLine));
++    int linearTile = int(gl_WorkGroupID.x + (gl_WorkGroupID.y * uint(TilesPerLine)));
+ 
+     uint coarseMaskLo = BinningMaskAndOffset[BinningCoarseMaskStart + linearTile*CoarseBinStride + 0];
+     uint coarseMaskHi = BinningMaskAndOffset[BinningCoarseMaskStart + linearTile*CoarseBinStride + 1];
+ 
+     uvec2 color, depth;
+     uvec2 attr = uvec2(ClearAttr, 0U);
+-    if ((DispCnt & (1<<14)) != 0U)
++    if ((DispCnt & (1U<<14)) != 0U)
+     {
+-        float scale = 1.0 / ScreenWidth;
++        float scale = 1.0 / float(ScreenWidth);
+         vec2 pos = (vec2(gl_GlobalInvocationID.xy) * scale) + ClearBitmapOffset;
+         color = uvec2(texture(ClearBitmapColor, pos).r, 0U);
+         depth = uvec2(texture(ClearBitmapDepth, pos).r, 0U);
+@@ -1495,16 +1512,16 @@ void main()
+     uint stencil = 0U;
+     bool prevIsShadowMask = false;
+ 
+-    ProcessCoarseMask(linearTile, coarseMaskLo, 0, color, depth, attr, stencil, prevIsShadowMask);
+-    ProcessCoarseMask(linearTile, coarseMaskHi, BinStride/2, color, depth, attr, stencil, prevIsShadowMask);
++    ProcessCoarseMask(linearTile, coarseMaskLo, 0u, color, depth, attr, stencil, prevIsShadowMask);
++    ProcessCoarseMask(linearTile, coarseMaskHi, uint(BinStride/2), color, depth, attr, stencil, prevIsShadowMask);
+ 
+     int resultOffset = int(gl_GlobalInvocationID.x) + int(gl_GlobalInvocationID.y) * ScreenWidth;
+-    ResultValue[ResultColorStart+resultOffset] = color.x;
+-    ResultValue[ResultColorStart+resultOffset+FramebufferStride] = color.y;
+-    ResultValue[ResultDepthStart+resultOffset] = depth.x;
+-    ResultValue[ResultDepthStart+resultOffset+FramebufferStride] = depth.y;
+-    ResultValue[ResultAttrStart+resultOffset] = attr.x;
+-    ResultValue[ResultAttrStart+resultOffset+FramebufferStride] = attr.y;
++    ResultValue[ResultColorStart+uint(resultOffset)] = color.x;
++    ResultValue[ResultColorStart+uint(resultOffset)+uint(FramebufferStride)] = color.y;
++    ResultValue[ResultDepthStart+uint(resultOffset)] = depth.x;
++    ResultValue[ResultDepthStart+uint(resultOffset)+uint(FramebufferStride)] = depth.y;
++    ResultValue[ResultAttrStart+uint(resultOffset)] = attr.x;
++    ResultValue[ResultAttrStart+uint(resultOffset)+uint(FramebufferStride)] = attr.y;
+ }
+ 
+ )";
+@@ -1518,7 +1535,7 @@ layout (binding = 0, rgba8) writeonly uniform image2D FinalFB;
+ 
+ uint BlendFog(uint color, uint depth)
+ {
+-    uint densityid = 0, densityfrac = 0;
++    uint densityid = 0U, densityfrac = 0U;
+ 
+     if (depth >= FogOffset)
+     {
+@@ -1526,10 +1543,10 @@ uint BlendFog(uint color, uint depth)
+         depth = (depth >> 2) << FogShift;
+ 
+         densityid = depth >> 17;
+-        if (densityid >= 32)
++        if (densityid >= 32U)
+         {
+-            densityid = 32;
+-            densityfrac = 0;
++            densityid = 32U;
++            densityfrac = 0U;
+         }
+         else
+         {
+@@ -1539,7 +1556,7 @@ uint BlendFog(uint color, uint depth)
+ 
+     uint density =
+         ((ToonTable[densityid].g * (0x20000U-densityfrac)) +
+-         (ToonTable[densityid+1].g * densityfrac)) >> 17;
++         (ToonTable[densityid+1U].g * densityfrac)) >> 17;
+     density = min(density, 128U);
+ 
+     uint colorRB = color & 0x3F003FU;
+@@ -1548,13 +1565,13 @@ uint BlendFog(uint color, uint depth)
+     uint fogRB = FogColor & 0x3F003FU;
+     uint fogGA = (FogColor >> 8) & 0x1F003FU;
+ 
+-    uint finalColorRB = ((fogRB * density) + (colorRB * (128-density))) >> 7;
+-    uint finalColorGA = ((fogGA * density) + (colorGA * (128-density))) >> 7;
++    uint finalColorRB = ((fogRB * density) + (colorRB * (128U-density))) >> 7;
++    uint finalColorGA = ((fogGA * density) + (colorGA * (128U-density))) >> 7;
+ 
+     finalColorRB &= 0x3F003FU;
+     finalColorGA &= 0x1F003FU;
+ 
+-    return (DispCnt & (1U<<6)) != 0
++    return (DispCnt & (1U<<6)) != 0U
+         ? (bitfieldInsert(color, finalColorGA >> 16, 24, 8))
+         : (finalColorRB | (finalColorGA << 8));
+ }
+@@ -1564,9 +1581,9 @@ void main()
+     int srcX = int(gl_GlobalInvocationID.x);
+     int resultOffset = int(srcX) + int(gl_GlobalInvocationID.y) * ScreenWidth;
+ 
+-    uvec2 color = uvec2(ResultValue[resultOffset+ResultColorStart], ResultValue[resultOffset+FramebufferStride+ResultColorStart]);
+-    uvec2 depth = uvec2(ResultValue[resultOffset+ResultDepthStart], ResultValue[resultOffset+FramebufferStride+ResultDepthStart]);
+-    uvec2 attr = uvec2(ResultValue[resultOffset+ResultAttrStart], ResultValue[resultOffset+FramebufferStride+ResultAttrStart]);
++    uvec2 color = uvec2(ResultValue[resultOffset+int(ResultColorStart)], ResultValue[resultOffset+FramebufferStride+int(ResultColorStart)]);
++    uvec2 depth = uvec2(ResultValue[resultOffset+int(ResultDepthStart)], ResultValue[resultOffset+FramebufferStride+int(ResultDepthStart)]);
++    uvec2 attr = uvec2(ResultValue[resultOffset+int(ResultAttrStart)], ResultValue[resultOffset+FramebufferStride+int(ResultAttrStart)]);
+ 
+ #ifdef EdgeMarking
+     if ((attr.x & 0xFU) != 0U)
+@@ -1574,25 +1591,25 @@ void main()
+         uvec4 otherAttr = uvec4(ClearAttr);
+         uvec4 otherDepth = uvec4(ClearDepth);
+ 
+-        if (srcX > 0U)
++        if (srcX > 0)
+         {
+-            otherAttr.x = ResultValue[resultOffset-1+ResultAttrStart];
+-            otherDepth.x = ResultValue[resultOffset-1+ResultDepthStart];
++            otherAttr.x = ResultValue[resultOffset-1+int(ResultAttrStart)];
++            otherDepth.x = ResultValue[resultOffset-1+int(ResultDepthStart)];
+         }
+-        if (srcX < ScreenWidth-1)
++        if (uint(srcX) < uint(ScreenWidth)-1U)
+         {
+-            otherAttr.y = ResultValue[resultOffset+1+ResultAttrStart];
+-            otherDepth.y = ResultValue[resultOffset+1+ResultDepthStart];
++            otherAttr.y = ResultValue[resultOffset+1+int(ResultAttrStart)];
++            otherDepth.y = ResultValue[resultOffset+1+int(ResultDepthStart)];
+         }
+         if (gl_GlobalInvocationID.y > 0U)
+         {
+-            otherAttr.z = ResultValue[resultOffset-ScreenWidth+ResultAttrStart];
+-            otherDepth.z = ResultValue[resultOffset-ScreenWidth+ResultDepthStart];
++            otherAttr.z = ResultValue[resultOffset-ScreenWidth+int(ResultAttrStart)];
++            otherDepth.z = ResultValue[resultOffset-ScreenWidth+int(ResultDepthStart)];
+         }
+-        if (gl_GlobalInvocationID.y < ScreenHeight-1)
++        if (gl_GlobalInvocationID.y < uint(ScreenHeight)-1U)
+         {
+-            otherAttr.w = ResultValue[resultOffset+ScreenWidth+ResultAttrStart];
+-            otherDepth.w = ResultValue[resultOffset+ScreenWidth+ResultDepthStart];
++            otherAttr.w = ResultValue[resultOffset+ScreenWidth+int(ResultAttrStart)];
++            otherDepth.w = ResultValue[resultOffset+ScreenWidth+int(ResultDepthStart)];
+         }
+ 
+         uint polyId = bitfieldExtract(attr.x, 24, 6);
+@@ -1618,7 +1635,7 @@ void main()
+         color.x = BlendFog(color.x, depth.x);
+     }
+ 
+-    if ((attr.x & 0xFU) != 0 && (attr.y & (1U<<15)) != 0U)
++    if ((attr.x & 0xFU) != 0U && (attr.y & (1U<<15)) != 0U)
+     {
+         color.y = BlendFog(color.y, depth.y);
+     }
+@@ -1626,11 +1643,11 @@ void main()
+ 
+ #ifdef AntiAliasing
+     // resolve anti-aliasing
+-    if ((attr.x & 0x3U) != 0)
++    if ((attr.x & 0x3U) != 0U)
+     {
+         uint coverage = (attr.x >> 8) & 0x1FU;
+ 
+-        if (coverage != 0)
++        if (coverage != 0U)
+         {
+             uint topRB = color.x & 0x3F003FU;
+             uint topG = color.x & 0x003F00U;
+@@ -1642,16 +1659,16 @@ void main()
+ 
+             coverage++;
+ 
+-            if (botA > 0)
++            if (botA > 0U)
+             {
+-                topRB = ((topRB * coverage) + (botRB * (32-coverage))) >> 5;
+-                topG = ((topG * coverage) + (botG * (32-coverage))) >> 5;
++                topRB = ((topRB * coverage) + (botRB * (32U-coverage))) >> 5;
++                topG = ((topG * coverage) + (botG * (32U-coverage))) >> 5;
+ 
+                 topRB &= 0x3F003FU;
+                 topG &= 0x003F00U;
+             }
+ 
+-            topA = ((topA * coverage) + (botA * (32-coverage))) >> 5;
++            topA = ((topA * coverage) + (botA * (32U-coverage))) >> 5;
+ 
+             color.x = topRB | topG | (topA << 24);
+         }
+@@ -1670,7 +1687,7 @@ void main()
+     //if ((gl_GlobalInvocationID.y % 8) == 7 || (gl_GlobalInvocationID.y % 8) == 7)
+     //    color.x = 0x1F00001FU | 0x40000000U;
+ 
+-    vec4 result = vec4(color.x & 0x3FU, bitfieldExtract(color.x, 8, 8), bitfieldExtract(color.x, 16, 8), bitfieldExtract(color.x, 24, 8));
++    vec4 result = vec4(float(color.x & 0x3FU), float(bitfieldExtract(color.x, 8, 8)), float(bitfieldExtract(color.x, 16, 8)), float(bitfieldExtract(color.x, 24, 8)));
+     result /= vec4(63.0, 63.0, 63.0, 31.0);
+     imageStore(FinalFB, ivec2(gl_GlobalInvocationID.xy), result);
+ }
+diff --git a/src/GPU3D_OpenGL.cpp b/src/GPU3D_OpenGL.cpp
+index 7bd208b6..598eef6e 100644
+--- a/src/GPU3D_OpenGL.cpp
++++ b/src/GPU3D_OpenGL.cpp
+@@ -124,8 +124,8 @@ bool GLRenderer3D::Init()
+     glEnable(GL_DEPTH_TEST);
+     glEnable(GL_STENCIL_TEST);
+ 
+-    glDepthRange(0, 1);
+-    glClearDepth(1.0);
++    OpenGL::DepthRange(0.0f, 1.0f);
++    OpenGL::ClearDepth(1.0f);
+ 
+     if (!OpenGL::CompileVertexFragmentProgram(ClearShaderPlain,
+             k3DClearVS, k3DClearFS,
+@@ -255,7 +255,7 @@ bool GLRenderer3D::Init()
+     glEnableVertexAttribArray(2); // texcoords
+     glVertexAttribIPointer(2, 2, GL_SHORT, 7*4, (void*)(3*4));
+     glEnableVertexAttribArray(3); // attrib
+-    glVertexAttribIPointer(3, 3, GL_UNSIGNED_INT, 7*4, (void*)(4*4));
++    glVertexAttribIPointer(3, 3, GL_INT, 7*4, (void*)(4*4));
+ 
+     glGenBuffers(1, &IndexBufferID);
+     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, IndexBufferID);
+@@ -301,6 +301,7 @@ GLRenderer3D::~GLRenderer3D()
+ 
+     glDeleteVertexArrays(1, &VertexArrayID);
+     glDeleteBuffers(1, &VertexBufferID);
++    glDeleteBuffers(1, &IndexBufferID);
+     glDeleteVertexArrays(1, &ClearVertexArrayID);
+     glDeleteBuffers(1, &ClearVertexBufferID);
+     glDeleteTextures(2, ClearBitmapTex);
+@@ -309,6 +310,11 @@ GLRenderer3D::~GLRenderer3D()
+ 
+     glDeleteBuffers(1, &ShaderConfigUBO);
+ 
++    glDeleteProgram(ClearShaderPlain);
++    glDeleteProgram(ClearShaderBitmap);
++    glDeleteProgram(FinalPassEdgeShader);
++    glDeleteProgram(FinalPassFogShader);
++
+     for (int i = 0; i < 2; i++)
+     {
+         if (!RenderShader[i]) continue;
+@@ -347,19 +353,19 @@ void GLRenderer3D::SetRenderSettings(int scale, bool betterpolygons) noexcept
+     ScreenH = 192 * scale;
+ 
+     glBindTexture(GL_TEXTURE_2D, ColorBufferTex);
+-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ScreenW, ScreenH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ScreenW, ScreenH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+ 
+     glBindTexture(GL_TEXTURE_2D, DepthBufferTex);
+     glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH24_STENCIL8, ScreenW, ScreenH, 0, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8, NULL);
+     glBindTexture(GL_TEXTURE_2D, AttrBufferTex);
+-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, ScreenW, ScreenH, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, ScreenW, ScreenH, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+ 
+     GLenum fbassign[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+ 
+     glBindFramebuffer(GL_FRAMEBUFFER, MainFramebuffer);
+-    glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, ColorBufferTex, 0);
+-    glFramebufferTexture(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, DepthBufferTex, 0);
+-    glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, AttrBufferTex, 0);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, ColorBufferTex, 0);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, DepthBufferTex, 0);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, AttrBufferTex, 0);
+     glDrawBuffers(2, fbassign);
+ 
+     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+@@ -1218,12 +1224,22 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
+         glEnable(GL_BLEND);
+         glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+ 
++        glDisable(GL_DEPTH_TEST);
++        glDisable(GL_STENCIL_TEST);
+         glDepthFunc(GL_ALWAYS);
+         glDepthMask(GL_FALSE);
+         glStencilFunc(GL_ALWAYS, 0, 0);
+         glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+         glStencilMask(0);
+ 
++        // Detach DepthBufferTex and AttrBufferTex while sampling them as textures to
++        // prevent rendering feedback loops (undefined behavior in OpenGL ES).
++        const GLenum attach0 = GL_COLOR_ATTACHMENT0;
++        const GLenum fbassign[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
++        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
++        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, 0, 0);
++        glDrawBuffers(1, &attach0);
++
+         glActiveTexture(GL_TEXTURE0);
+         glBindTexture(GL_TEXTURE_2D, DepthBufferTex);
+         glActiveTexture(GL_TEXTURE1);
+@@ -1267,6 +1283,10 @@ void GLRenderer3D::RenderSceneChunk(int y, int h)
+ 
+             glDrawArrays(GL_TRIANGLES, 0, 2*3);
+         }
++
++        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_TEXTURE_2D, DepthBufferTex, 0);
++        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, AttrBufferTex, 0);
++        glDrawBuffers(2, fbassign);
+     }
+ }
+ 
+@@ -1381,8 +1401,8 @@ void GLRenderer3D::RenderFrame()
+     ShaderConfig.uFogOffset = GPU3D.RenderFogOffset;
+     ShaderConfig.uFogShift = GPU3D.RenderFogShift;
+ 
+-    glBindBuffer(GL_UNIFORM_BUFFER, ShaderConfigUBO);
+-    void* unibuf = glMapBuffer(GL_UNIFORM_BUFFER, GL_WRITE_ONLY);
++    glBindBufferBase(GL_UNIFORM_BUFFER, 0, ShaderConfigUBO);
++    void* unibuf = glMapBufferRange(GL_UNIFORM_BUFFER, 0, sizeof(ShaderConfig), GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+     if (unibuf) memcpy(unibuf, &ShaderConfig, sizeof(ShaderConfig));
+     glUnmapBuffer(GL_UNIFORM_BUFFER);
+ 
+diff --git a/src/GPU3D_TexcacheOpenGL.cpp b/src/GPU3D_TexcacheOpenGL.cpp
+index 08c684b5..6a8efe95 100644
+--- a/src/GPU3D_TexcacheOpenGL.cpp
++++ b/src/GPU3D_TexcacheOpenGL.cpp
+@@ -1,4 +1,5 @@
+ #include "GPU3D_TexcacheOpenGL.h"
++#include "OpenGLSupport.h"
+ 
+ namespace melonDS
+ {
+@@ -10,8 +11,10 @@ GLuint TexcacheOpenGLLoader::GenerateTexture(u32 width, u32 height, u32 layers)
+     glBindTexture(GL_TEXTURE_2D_ARRAY, texarray);
+     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_BASE_LEVEL, 0);
++    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 0);
+ 
+-    if (IsCompute)
++    if (IsCompute || OpenGL::IsGLES())
+         glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA8UI, width, height, layers);
+     else
+         glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8UI, width, height, layers, 0, GL_RGBA_INTEGER, GL_UNSIGNED_BYTE, nullptr);
+diff --git a/src/GPU_OpenGL.cpp b/src/GPU_OpenGL.cpp
+index 48533694..856d75b7 100644
+--- a/src/GPU_OpenGL.cpp
++++ b/src/GPU_OpenGL.cpp
+@@ -33,11 +33,29 @@ using Platform::LogLevel;
+ #include "OpenGL_shaders/CaptureDownscaleFS.h"
+ 
+ 
++static inline u16 ConvertABGR1555ToRGBA5551(u16 value)
++{
++    return ((value & 0x001F) << 11) |
++           ((value & 0x03E0) << 1) |
++           ((value & 0x7C00) >> 9) |
++           (value >> 15);
++}
++
++static inline u16 ConvertRGBA8ToABGR1555(u32 px)
++{
++    u16 r = (px >> 3) & 0x1F;
++    u16 g = (px >> 11) & 0x1F;
++    u16 b = (px >> 19) & 0x1F;
++    u16 a = (px >> 31) & 0x1;
++    return r | (g << 5) | (b << 10) | (a << 15);
++}
++
+ GLRenderer::GLRenderer(melonDS::NDS& nds, bool compute)
+     : Renderer(nds.GPU)
+ {
+     AuxInputBuffer[0] = new u16[256 * 256];
+     AuxInputBuffer[1] = new u16[256 * 192];
++    CaptureSyncBuffer = new u32[256 * 256];
+ 
+     Rend2D_A = std::make_unique<GLRenderer2D>(GPU.GPU2D_A, *this);
+     Rend2D_B = std::make_unique<GLRenderer2D>(GPU.GPU2D_B, *this);
+@@ -146,7 +164,7 @@ bool GLRenderer::Init()
+     glGenTextures(1, &AuxInputTex);
+     glBindTexture(GL_TEXTURE_2D_ARRAY, AuxInputTex);
+     glTexParams(GL_TEXTURE_2D_ARRAY, GL_REPEAT);
+-    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGB5_A1, 256, 256, 2, 0, GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, nullptr);
++    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGB5_A1, 256, 256, 2, 0, GL_RGBA, GL_UNSIGNED_SHORT_5_5_5_1, nullptr);
+ 
+     glGenTextures(1, &CaptureVRAMTex);
+     glBindTexture(GL_TEXTURE_2D_ARRAY, CaptureVRAMTex);
+@@ -173,12 +191,13 @@ bool GLRenderer::Init()
+     glGenTextures(1, &CaptureSyncTex);
+     glBindTexture(GL_TEXTURE_2D, CaptureSyncTex);
+     glTexParams(GL_TEXTURE_2D, GL_CLAMP_TO_EDGE);
+-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB5_A1, 256, 256, 0, GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, nullptr);
++    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 256, 256, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+ 
++    const GLenum attach0 = GL_COLOR_ATTACHMENT0;
+     glGenFramebuffers(1, &CaptureSyncFB);
+     glBindFramebuffer(GL_FRAMEBUFFER, CaptureSyncFB);
+-    glFramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, CaptureSyncTex, 0);
+-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
++    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, CaptureSyncTex, 0);
++    glDrawBuffers(1, &attach0);
+     glReadBuffer(GL_COLOR_ATTACHMENT0);
+ 
+     // UBOs
+@@ -187,13 +206,13 @@ bool GLRenderer::Init()
+     glBindBuffer(GL_UNIFORM_BUFFER, FPConfigUBO);
+     static_assert((sizeof(sFinalPassConfig) & 15) == 0);
+     glBufferData(GL_UNIFORM_BUFFER, sizeof(sFinalPassConfig), nullptr, GL_STREAM_DRAW);
+-    glBindBufferBase(GL_UNIFORM_BUFFER, 30, FPConfigUBO);
++    glBindBufferBase(GL_UNIFORM_BUFFER, 6, FPConfigUBO);
+ 
+     glGenBuffers(1, &CaptureConfigUBO);
+     glBindBuffer(GL_UNIFORM_BUFFER, CaptureConfigUBO);
+     static_assert((sizeof(sCaptureConfig) & 15) == 0);
+     glBufferData(GL_UNIFORM_BUFFER, sizeof(sCaptureConfig), nullptr, GL_STREAM_DRAW);
+-    glBindBufferBase(GL_UNIFORM_BUFFER, 31, CaptureConfigUBO);
++    glBindBufferBase(GL_UNIFORM_BUFFER, 7, CaptureConfigUBO);
+ 
+     // shader config
+ 
+@@ -207,7 +226,7 @@ bool GLRenderer::Init()
+     glUniform1i(uniloc, 2);
+ 
+     uniloc = glGetUniformBlockIndex(FPShader, "ubFinalPassConfig");
+-    glUniformBlockBinding(FPShader, uniloc, 30);
++    glUniformBlockBinding(FPShader, uniloc, 6);
+ 
+ 
+     glUseProgram(CaptureShader);
+@@ -218,7 +237,7 @@ bool GLRenderer::Init()
+     glUniform1i(uniloc, 1);
+ 
+     uniloc = glGetUniformBlockIndex(CaptureShader, "ubCaptureConfig");
+-    glUniformBlockBinding(CaptureShader, uniloc, 31);
++    glUniformBlockBinding(CaptureShader, uniloc, 7);
+ 
+ 
+     glUseProgram(CapDownShader);
+@@ -264,6 +283,7 @@ GLRenderer::~GLRenderer()
+ 
+     delete[] AuxInputBuffer[0];
+     delete[] AuxInputBuffer[1];
++    delete[] CaptureSyncBuffer;
+ 
+     glDeleteTextures(1, &CaptureOutput256Tex);
+     glDeleteFramebuffers(4, CaptureOutput256FB);
+@@ -351,40 +371,41 @@ void GLRenderer::SetScaleFactor(int scale)
+     ScreenW = 256 * scale;
+     ScreenH = 192 * scale;
+ 
++    const GLenum attach0 = GL_COLOR_ATTACHMENT0;
+     const GLenum fbassign2[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+ 
+     glBindTexture(GL_TEXTURE_2D_ARRAY, CaptureOutput256Tex);
+-    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, 256*ScaleFactor, 256*ScaleFactor, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 256*ScaleFactor, 256*ScaleFactor, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+ 
+     for (int i = 0; i < 4; i++)
+     {
+         glBindFramebuffer(GL_FRAMEBUFFER, CaptureOutput256FB[i]);
+         glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, CaptureOutput256Tex, 0, i);
+-        glDrawBuffer(GL_COLOR_ATTACHMENT0);
++        glDrawBuffers(1, &attach0);
+     }
+ 
+     glBindTexture(GL_TEXTURE_2D_ARRAY, CaptureOutput128Tex);
+-    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, 128*ScaleFactor, 128*ScaleFactor, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 128*ScaleFactor, 128*ScaleFactor, 16, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+ 
+     for (int i = 0; i < 16; i++)
+     {
+         glBindFramebuffer(GL_FRAMEBUFFER, CaptureOutput128FB[i]);
+         glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, CaptureOutput128Tex, 0, i);
+-        glDrawBuffer(GL_COLOR_ATTACHMENT0);
++        glDrawBuffers(1, &attach0);
+     }
+ 
+     glBindTexture(GL_TEXTURE_2D_ARRAY, CaptureVRAMTex);
+-    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, 256*ScaleFactor, 256*ScaleFactor, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++    glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 256*ScaleFactor, 256*ScaleFactor, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+ 
+     glBindFramebuffer(GL_FRAMEBUFFER, CaptureVRAMFB);
+     glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, CaptureVRAMTex, 0, 0);
+     glReadBuffer(GL_COLOR_ATTACHMENT0);
+-    glDrawBuffer(GL_COLOR_ATTACHMENT0);
++    glDrawBuffers(1, &attach0);
+ 
+     for (int i = 0; i < 2; i++)
+     {
+         glBindTexture(GL_TEXTURE_2D_ARRAY, FPOutputTex[i]);
+-        glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA, ScreenW, ScreenH, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
++        glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, ScreenW, ScreenH, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+ 
+         glBindFramebuffer(GL_FRAMEBUFFER, FPOutputFB[i]);
+         glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, FPOutputTex[i], 0, 0);
+@@ -488,7 +509,7 @@ void GLRenderer::DrawScanline(u32 line)
+ 
+             for (int i = 0; i < 256; i++)
+             {
+-                adst[i] = vram[vramoffset];
++                adst[i] = ConvertABGR1555ToRGBA5551(vram[vramoffset]);
+                 vramoffset++;
+             }
+         }
+@@ -508,7 +529,7 @@ void GLRenderer::DrawScanline(u32 line)
+         u16* adst = &AuxInputBuffer[1][line * 256];
+         for (int i = 0; i < 256; i++)
+         {
+-            adst[i] = GPU.DispFIFOBuffer[i];
++            adst[i] = ConvertABGR1555ToRGBA5551(GPU.DispFIFOBuffer[i]);
+         }
+     }
+ }
+@@ -571,12 +592,12 @@ void GLRenderer::RenderScreen(int ystart, int yend)
+             if ((AuxUsageMask & (1<<0)) && (vramcap == -1))
+             {
+                 glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 0, 256, 256, 1, GL_RGBA,
+-                                GL_UNSIGNED_SHORT_1_5_5_5_REV, AuxInputBuffer[0]);
++                                GL_UNSIGNED_SHORT_5_5_5_1, AuxInputBuffer[0]);
+             }
+             if (AuxUsageMask & (1<<1))
+             {
+                 glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, 1, 256, 192, 1, GL_RGBA,
+-                                GL_UNSIGNED_SHORT_1_5_5_5_REV, AuxInputBuffer[1]);
++                                GL_UNSIGNED_SHORT_5_5_5_1, AuxInputBuffer[1]);
+             }
+         }
+ 
+@@ -601,7 +622,7 @@ void GLRenderer::RenderScreen(int ystart, int yend)
+             FinalPassConfig.uAuxColorFactor = 62.f;
+         }
+ 
+-        glBindBuffer(GL_UNIFORM_BUFFER, FPConfigUBO);
++        glBindBufferBase(GL_UNIFORM_BUFFER, 6, FPConfigUBO);
+         glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(FinalPassConfig), &FinalPassConfig);
+ 
+         glBindBuffer(GL_ARRAY_BUFFER, FPVertexBufferID);
+@@ -761,7 +782,7 @@ void GLRenderer::DoCapture(int ystart, int yend)
+     CaptureConfig.uBlendFactors[0] = eva;
+     CaptureConfig.uBlendFactors[1] = evb;
+ 
+-    glBindBuffer(GL_UNIFORM_BUFFER, CaptureConfigUBO);
++    glBindBufferBase(GL_UNIFORM_BUFFER, 7, CaptureConfigUBO);
+     glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(CaptureConfig), &CaptureConfig);
+ 
+     glColorMaski(0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+@@ -880,7 +901,11 @@ void GLRenderer::SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete)
+         glBindFramebuffer(GL_READ_FRAMEBUFFER, CaptureSyncFB);
+ 
+         glReadPixels(0, 0, 128, 128,
+-                     GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, &vram[start * 64 * 512]);
++                     GL_RGBA, GL_UNSIGNED_BYTE, CaptureSyncBuffer);
++
++        u16* dst = reinterpret_cast<u16*>(&vram[start * 64 * 512]);
++        for (int k = 0; k < 128 * 128; k++)
++            dst[k] = ConvertRGBA8ToABGR1555(CaptureSyncBuffer[k]);
+ 
+         for (u32 j = start * 64; j < (start+1) * 64; j++)
+             GPU.VRAMDirty[bank][j] = true;
+@@ -898,8 +923,14 @@ void GLRenderer::SyncVRAMCapture(u32 bank, u32 start, u32 len, bool complete)
+             if (end > 4)
+                 end = 4;
+ 
+-            glReadPixels(0, pos * 64, 256, (end - pos) * 64,
+-                         GL_RGBA, GL_UNSIGNED_SHORT_1_5_5_5_REV, &vram[pos * 64 * 512]);
++            const u32 rows = (end - pos) * 64;
++            glReadPixels(0, pos * 64, 256, rows,
++                         GL_RGBA, GL_UNSIGNED_BYTE, CaptureSyncBuffer);
++
++            u16* dst = reinterpret_cast<u16*>(&vram[pos * 64 * 512]);
++            const u32 count = 256 * rows;
++            for (u32 k = 0; k < count; k++)
++                dst[k] = ConvertRGBA8ToABGR1555(CaptureSyncBuffer[k]);
+ 
+             for (u32 j = pos * 64; j < end * 64; j++)
+                 GPU.VRAMDirty[bank][j] = true;
+diff --git a/src/GPU_OpenGL.h b/src/GPU_OpenGL.h
+index 5fa2db82..328090a2 100644
+--- a/src/GPU_OpenGL.h
++++ b/src/GPU_OpenGL.h
+@@ -130,6 +130,7 @@ private:
+ 
+     GLuint CaptureSyncFB {};
+     GLuint CaptureSyncTex {};
++    u32* CaptureSyncBuffer {};
+ 
+     u16* AuxInputBuffer[2] {};
+     u8 AuxUsageMask {};
+diff --git a/src/OpenGLSupport.cpp b/src/OpenGLSupport.cpp
+index accc7355..5d21dd5d 100644
+--- a/src/OpenGLSupport.cpp
++++ b/src/OpenGLSupport.cpp
+@@ -72,6 +72,86 @@ std::vector<u64> NewShaders;
+ constexpr u32 ShaderCacheMagic = 0x11CAC4E1;
+ constexpr u32 ShaderCacheVersion = 1;
+ 
++bool IsGLES()
++{
++#ifdef HAVE_OPENGLES
++    return true;
++#else
++    if (!glGetString)
++        return false;
++    const char* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
++    return version && strncmp(version, "OpenGL ES", 9) == 0;
++#endif
++}
++
++void DepthRange(float nearVal, float farVal)
++{
++#ifdef HAVE_OPENGLES
++    glDepthRangef(nearVal, farVal);
++#else
++    if (IsGLES() && glDepthRangef)
++        glDepthRangef(nearVal, farVal);
++    else
++        glDepthRange(nearVal, farVal);
++#endif
++}
++
++void ClearDepth(float depth)
++{
++#ifdef HAVE_OPENGLES
++    glClearDepthf(depth);
++#else
++    if (IsGLES() && glClearDepthf)
++        glClearDepthf(depth);
++    else
++        glClearDepth(depth);
++#endif
++}
++
++static std::string PrepareShaderSource(const std::string& source)
++{
++    const bool gles = IsGLES();
++    size_t versionPos = source.find("#version");
++    size_t afterVersion = 0;
++    if (versionPos != std::string::npos)
++    {
++        size_t newlinePos = source.find('\n', versionPos);
++        if (newlinePos != std::string::npos)
++            afterVersion = newlinePos + 1;
++        else
++            afterVersion = source.size();
++    }
++
++    if (gles)
++    {
++        static const char* kGLESHeader =
++            "#version 300 es\n"
++            "#define OPENGL_ES 1\n"
++            "precision highp float;\n"
++            "precision highp int;\n"
++            "precision highp sampler2D;\n"
++            "precision highp sampler2DArray;\n"
++            "precision highp isampler2D;\n"
++            "precision highp usampler2D;\n"
++            "precision highp usampler2DArray;\n"
++            "#define OUT_LOCATION(n) layout(location = n)\n";
++
++        std::string result;
++        result.reserve(source.size() + 256);
++        result += kGLESHeader;
++        result.append(source, afterVersion, std::string::npos);
++        return result;
++    }
++
++    static const char* kGLMacros = "#define OUT_LOCATION(n)\n";
++    std::string result;
++    result.reserve(source.size() + 32);
++    result.append(source, 0, afterVersion);
++    result += kGLMacros;
++    result.append(source, afterVersion, std::string::npos);
++    return result;
++}
++
+ void LoadShaderCache()
+ {
+     // for now the shader cache only contains only compute shaders
+@@ -330,10 +410,13 @@ bool CompileVertexFragmentProgram(GLuint& result,
+ 
+     bool linkingSucess = false;
+ 
+-    if (!CompilerShader(shaders[0], vs, name, "vertex"))
++    std::string preparedVS = PrepareShaderSource(vs);
++    std::string preparedFS = PrepareShaderSource(fs);
++
++    if (!CompilerShader(shaders[0], preparedVS, name, "vertex"))
+         goto error;
+ 
+-    if (!CompilerShader(shaders[1], fs, name, "fragment"))
++    if (!CompilerShader(shaders[1], preparedFS, name, "fragment"))
+         goto error;
+ 
+ 
+@@ -341,10 +424,17 @@ bool CompileVertexFragmentProgram(GLuint& result,
+     {
+         glBindAttribLocation(result, target.Location, target.Name);
+     }
+-    for (const AttributeTarget& target : fragmentOutAttrs)
++#ifndef HAVE_OPENGLES
++    if (!IsGLES())
+     {
+-        glBindFragDataLocation(result, target.Location, target.Name);
++        for (const AttributeTarget& target : fragmentOutAttrs)
++        {
++            glBindFragDataLocation(result, target.Location, target.Name);
++        }
+     }
++#else
++    (void)fragmentOutAttrs;
++#endif
+ 
+     linkingSucess = LinkProgram(result, shaders, 2);
+ 
+diff --git a/src/OpenGLSupport.h b/src/OpenGLSupport.h
+index c6bdc74c..55f9ad9a 100644
+--- a/src/OpenGLSupport.h
++++ b/src/OpenGLSupport.h
+@@ -31,6 +31,10 @@ namespace melonDS::OpenGL
+ void LoadShaderCache();
+ void SaveShaderCache();
+ 
++bool IsGLES();
++void DepthRange(float nearVal, float farVal);
++void ClearDepth(float depth);
++
+ struct AttributeTarget
+ {
+     const char* Name;
+diff --git a/src/OpenGL_shaders/2DCompositorFS.glsl b/src/OpenGL_shaders/2DCompositorFS.glsl
+index 1de6ef04..a6a4e2ca 100644
+--- a/src/OpenGL_shaders/2DCompositorFS.glsl
++++ b/src/OpenGL_shaders/2DCompositorFS.glsl
+@@ -53,7 +53,7 @@ uniform int uScaleFactor;
+ 
+ smooth in vec4 fTexcoord;
+ 
+-out vec4 oColor;
++OUT_LOCATION(0) out vec4 oColor;
+ 
+ int MosaicX = 0;
+ 
+@@ -93,7 +93,7 @@ vec4 BG0CalcAndFetch(vec2 coord, int line)
+ 
+     if (uScanline[line].BGMosaicEnable[0])
+     {
+-        bgpos = floor(bgpos) - vec2(MosaicX, 0);
++        bgpos = floor(bgpos) - vec2(float(MosaicX), 0.0);
+     }
+ 
+     return BG0Fetch(bgpos / vec2(uBGConfig[0].Size));
+@@ -106,7 +106,7 @@ vec4 BG1CalcAndFetch(vec2 coord, int line)
+ 
+     if (uScanline[line].BGMosaicEnable[1])
+     {
+-        bgpos = floor(bgpos) - vec2(MosaicX, 0);
++        bgpos = floor(bgpos) - vec2(float(MosaicX), 0.0);
+     }
+ 
+     return BG1Fetch(bgpos / vec2(uBGConfig[1].Size));
+@@ -119,8 +119,8 @@ vec4 BG2CalcAndFetch(vec2 coord, int line)
+     if (uBGConfig[2].Type >= 2)
+     {
+         // rotscale BG
+-        bgpos = vec2(bgoffset.xy) / 256;
+-        vec4 rotscale = vec4(uScanline[line].BGRotscale[0]) / 256;
++        bgpos = vec2(bgoffset.xy) / 256.0;
++        vec4 rotscale = vec4(uScanline[line].BGRotscale[0]) / 256.0;
+         mat2 rsmatrix = mat2(rotscale.xy, rotscale.zw);
+         bgpos = bgpos + (coord * rsmatrix);
+     }
+@@ -132,21 +132,21 @@ vec4 BG2CalcAndFetch(vec2 coord, int line)
+ 
+     if (uScanline[line].BGMosaicEnable[2])
+     {
+-        bgpos = floor(bgpos) - vec2(MosaicX, 0);
++        bgpos = floor(bgpos) - vec2(float(MosaicX), 0.0);
+     }
+ 
+     if (uBGConfig[2].Type >= 7)
+     {
+         // hi-res capture
+-        bgpos.y += uBGConfig[2].MapOffset;
+-        vec3 capcoord = vec3(bgpos / vec2(uBGConfig[2].Size), uBGConfig[2].TileOffset);
++        bgpos.y += float(uBGConfig[2].MapOffset);
++        vec3 capcoord = vec3(bgpos / vec2(uBGConfig[2].Size), float(uBGConfig[2].TileOffset));
+ 
+         // due to the possible weirdness of display capture buffers,
+         // we need to do custom wraparound handling
+         if (uBGConfig[2].Clamp)
+         {
+-            if (any(lessThan(capcoord.xy, vec2(0))) || any(greaterThanEqual(capcoord.xy, vec2(1))))
+-                return vec4(0);
++            if (any(lessThan(capcoord.xy, vec2(0.0))) || any(greaterThanEqual(capcoord.xy, vec2(1.0))))
++                return vec4(0.0);
+         }
+ 
+         if (uBGConfig[2].Type == 7)
+@@ -165,8 +165,8 @@ vec4 BG3CalcAndFetch(vec2 coord, int line)
+     if (uBGConfig[3].Type >= 2)
+     {
+         // rotscale BG
+-        bgpos = vec2(bgoffset.xy) / 256;
+-        vec4 rotscale = vec4(uScanline[line].BGRotscale[1]) / 256;
++        bgpos = vec2(bgoffset.xy) / 256.0;
++        vec4 rotscale = vec4(uScanline[line].BGRotscale[1]) / 256.0;
+         mat2 rsmatrix = mat2(rotscale.xy, rotscale.zw);
+         bgpos = bgpos + (coord * rsmatrix);
+     }
+@@ -178,21 +178,21 @@ vec4 BG3CalcAndFetch(vec2 coord, int line)
+ 
+     if (uScanline[line].BGMosaicEnable[3])
+     {
+-        bgpos = floor(bgpos) - vec2(MosaicX, 0);
++        bgpos = floor(bgpos) - vec2(float(MosaicX), 0.0);
+     }
+ 
+     if (uBGConfig[3].Type >= 7)
+     {
+         // hi-res capture
+-        bgpos.y += uBGConfig[3].MapOffset;
+-        vec3 capcoord = vec3(bgpos / vec2(uBGConfig[3].Size), uBGConfig[3].TileOffset);
++        bgpos.y += float(uBGConfig[3].MapOffset);
++        vec3 capcoord = vec3(bgpos / vec2(uBGConfig[3].Size), float(uBGConfig[3].TileOffset));
+ 
+         // due to the possible weirdness of display capture buffers,
+         // we need to do custom wraparound handling
+         if (uBGConfig[3].Clamp)
+         {
+-            if (any(lessThan(capcoord.xy, vec2(0))) || any(greaterThanEqual(capcoord.xy, vec2(1))))
+-                return vec4(0);
++            if (any(lessThan(capcoord.xy, vec2(0.0))) || any(greaterThanEqual(capcoord.xy, vec2(1.0))))
++                return vec4(0.0);
+         }
+ 
+         if (uBGConfig[3].Type == 7)
+@@ -206,6 +206,8 @@ vec4 BG3CalcAndFetch(vec2 coord, int line)
+ 
+ void CalcSpriteMosaic(in ivec2 coord, out ivec4 objflags, out vec4 objcolor)
+ {
++    objflags = ivec4(0);
++    objcolor = vec4(0.0);
+     for (int i = 0; i < 16; i++)
+     {
+         ivec2 curpos = ivec2(coord.x - 15 + i, coord.y);
+@@ -213,7 +215,7 @@ void CalcSpriteMosaic(in ivec2 coord, out ivec4 objflags, out vec4 objcolor)
+         if (curpos.x < 0)
+         {
+             objflags = ivec4(0);
+-            objcolor = vec4(0);
++            objcolor = vec4(0.0);
+         }
+         else
+         {
+@@ -304,7 +306,7 @@ vec4 CompositeLayers()
+     {
+         for (int bg = 3; bg >= 0; bg--)
+         {
+-            if ((uBGPrio[bg] == prio) && (layercol[bg].a > 0) && ((winsel & (1u << bg)) != 0u))
++            if ((uBGPrio[bg] == prio) && (layercol[bg].a > 0.0) && ((winsel & (1u << bg)) != 0u))
+             {
+                 col2 = col1;
+                 mask2 = mask1 << 8;
+@@ -314,7 +316,7 @@ vec4 CompositeLayers()
+             }
+         }
+ 
+-        if (uEnableOBJ && (objflags.a == prio) && (layercol[4].a > 0) && ((winsel & (1u << 4)) != 0u))
++        if (uEnableOBJ && (objflags.a == prio) && (layercol[4].a > 0.0) && ((winsel & (1u << 4)) != 0u))
+         {
+             col2 = col1;
+             mask2 = mask1 << 8;
+@@ -388,7 +390,7 @@ vec4 CompositeLayers()
+         col1 = ((col1 * eva) + (col2 * evb) + 0x10) >> 5;
+     }
+ 
+-    return vec4(vec3(col1.rgb << 2) / 255.0, 1);
++    return vec4(vec3(col1.rgb << 2) / 255.0, 1.0);
+ }
+ 
+ void main()
+diff --git a/src/OpenGL_shaders/2DCompositorVS.glsl b/src/OpenGL_shaders/2DCompositorVS.glsl
+index 48e10ea6..c2b93ec9 100644
+--- a/src/OpenGL_shaders/2DCompositorVS.glsl
++++ b/src/OpenGL_shaders/2DCompositorVS.glsl
+@@ -8,7 +8,7 @@ smooth out vec4 fTexcoord;
+ 
+ void main()
+ {
+-    gl_Position = vec4((vPosition * 2) - 1, 0, 1);
+-    fTexcoord.xy = vPosition * vec2(256, 192);
+-    fTexcoord.zw = fTexcoord.xy * uScaleFactor;
++    gl_Position = vec4((vPosition * 2.0) - 1.0, 0.0, 1.0);
++    fTexcoord.xy = vPosition * vec2(256.0, 192.0);
++    fTexcoord.zw = fTexcoord.xy * float(uScaleFactor);
+ }
+diff --git a/src/OpenGL_shaders/2DLayerPreFS.glsl b/src/OpenGL_shaders/2DLayerPreFS.glsl
+index 016b4160..41f8049d 100644
+--- a/src/OpenGL_shaders/2DLayerPreFS.glsl
++++ b/src/OpenGL_shaders/2DLayerPreFS.glsl
+@@ -23,7 +23,7 @@ uniform int uCurBG;
+ 
+ smooth in vec2 fTexcoord;
+ 
+-out vec4 oColor;
++OUT_LOCATION(0) out vec4 oColor;
+ 
+ vec4 GetBGPalEntry(int layer, int pal, int id)
+ {
+@@ -51,7 +51,7 @@ int VRAMRead16(int addr)
+ 
+ vec4 GetBGLayerPixel(int layer, ivec2 coord)
+ {
+-    vec4 ret;
++    vec4 ret = vec4(0.0);
+ 
+     if (uBGConfig[layer].Type == 0)
+     {
+@@ -102,7 +102,7 @@ vec4 GetBGLayerPixel(int layer, ivec2 coord)
+         col += ((mapval >> 12) << 4);
+ 
+         ret = GetBGPalEntry(layer, 0, col);
+-        ret.a = ((col & 0xF) == 0) ? 0 : 1;
++        ret.a = ((col & 0xF) == 0) ? 0.0 : 1.0;
+     }
+     else if (uBGConfig[layer].Type == 1)
+     {
+@@ -149,7 +149,7 @@ vec4 GetBGLayerPixel(int layer, ivec2 coord)
+         int pal = (uBGConfig[layer].PalOffset != 0) ? (mapval >> 12) : 0;
+ 
+         ret = GetBGPalEntry(layer, pal, col);
+-        ret.a = (col == 0) ? 0 : 1;
++        ret.a = (col == 0) ? 0.0 : 1.0;
+     }
+     else if (uBGConfig[layer].Type == 2)
+     {
+@@ -168,7 +168,7 @@ vec4 GetBGLayerPixel(int layer, ivec2 coord)
+         int col = VRAMRead8(tileoffset);
+ 
+         ret = GetBGPalEntry(layer, 0, col);
+-        ret.a = (col == 0) ? 0 : 1;
++        ret.a = (col == 0) ? 0.0 : 1.0;
+     }
+     else if (uBGConfig[layer].Type == 3)
+     {
+@@ -195,7 +195,7 @@ vec4 GetBGLayerPixel(int layer, ivec2 coord)
+         int pal = (uBGConfig[layer].PalOffset != 0) ? (mapval >> 12) : 0;
+ 
+         ret = GetBGPalEntry(layer, pal, col);
+-        ret.a = (col == 0) ? 0 : 1;
++        ret.a = (col == 0) ? 0.0 : 1.0;
+     }
+     else if (uBGConfig[layer].Type == 4)
+     {
+@@ -208,7 +208,7 @@ vec4 GetBGLayerPixel(int layer, ivec2 coord)
+         int col = VRAMRead8(mapoffset);
+ 
+         ret = GetBGPalEntry(layer, 0, col);
+-        ret.a = (col == 0) ? 0 : 1;
++        ret.a = (col == 0) ? 0.0 : 1.0;
+     }
+     else if (uBGConfig[layer].Type == 5)
+     {
+@@ -220,9 +220,9 @@ vec4 GetBGLayerPixel(int layer, ivec2 coord)
+ 
+         int col = VRAMRead16(mapoffset);
+ 
+-        ret.r = float((col << 1) & 0x3E) / 63;
+-        ret.g = float((col >> 4) & 0x3E) / 63;
+-        ret.b = float((col >> 9) & 0x3E) / 63;
++        ret.r = float((col << 1) & 0x3E) / 63.0;
++        ret.g = float((col >> 4) & 0x3E) / 63.0;
++        ret.b = float((col >> 9) & 0x3E) / 63.0;
+         ret.a = float(col >> 15);
+     }
+ 
+diff --git a/src/OpenGL_shaders/2DLayerPreVS.glsl b/src/OpenGL_shaders/2DLayerPreVS.glsl
+index c4af8177..dab4afaf 100644
+--- a/src/OpenGL_shaders/2DLayerPreVS.glsl
++++ b/src/OpenGL_shaders/2DLayerPreVS.glsl
+@@ -24,6 +24,6 @@ smooth out vec2 fTexcoord;
+ 
+ void main()
+ {
+-    gl_Position = vec4((vPosition * 2) - 1, 0, 1);
++    gl_Position = vec4((vPosition * 2.0) - 1.0, 0.0, 1.0);
+     fTexcoord = vPosition * vec2(uBGConfig[uCurBG].Size);
+ }
+diff --git a/src/OpenGL_shaders/2DSpriteFS.glsl b/src/OpenGL_shaders/2DSpriteFS.glsl
+index 6bb0c4fd..98347fb5 100644
+--- a/src/OpenGL_shaders/2DSpriteFS.glsl
++++ b/src/OpenGL_shaders/2DSpriteFS.glsl
+@@ -38,8 +38,8 @@ flat in int fSpriteIndex;
+ smooth in vec2 fPosition;
+ smooth in vec2 fTexcoord;
+ 
+-out vec4 oColor;
+-out vec4 oFlags;
++OUT_LOCATION(0) out vec4 oColor;
++OUT_LOCATION(1) out vec4 oFlags;
+ 
+ vec4 GetSpritePixel(int sprite, vec2 coord)
+ {
+@@ -50,7 +50,7 @@ vec4 GetSpritePixel(int sprite, vec2 coord)
+ 
+ void main()
+ {
+-    vec4 col, flags = vec4(0);
++    vec4 col = vec4(0.0), flags = vec4(0.0);
+     vec2 coord = fTexcoord;
+ 
+     if (uOAM[fSpriteIndex].Mosaic)
+@@ -58,11 +58,11 @@ void main()
+         int line = int(fPosition.y);
+         int mosline = uMosaicLine[line>>2][line&0x3];
+ 
+-        float ymin = 0;
++        float ymin = 0.0;
+         if (uOAM[fSpriteIndex].Rotscale != -1)
+             ymin = -float(uOAM[fSpriteIndex].Size.y) / 2.0;
+ 
+-        float mosy = coord.y - (line - mosline);
++        float mosy = coord.y - float(line - mosline);
+         if (coord.y >= ymin)
+             coord.y = max(mosy, ymin);
+     }
+@@ -73,10 +73,10 @@ void main()
+         // fTexcoord is based on the sprite center
+ 
+         vec2 sprsize = vec2(uOAM[fSpriteIndex].Size);
+-        vec4 rotscale = vec4(uRotscale[uOAM[fSpriteIndex].Rotscale]) / 256;
++        vec4 rotscale = vec4(uRotscale[uOAM[fSpriteIndex].Rotscale]) / 256.0;
+         mat2 rsmatrix = mat2(rotscale.xy, rotscale.zw);
+-        coord = (coord * rsmatrix) + (sprsize / 2);
+-        if (any(lessThan(coord, vec2(0)))) discard;
++        coord = (coord * rsmatrix) + (sprsize / 2.0);
++        if (any(lessThan(coord, vec2(0.0)))) discard;
+         if (any(greaterThanEqual(coord, sprsize))) discard;
+     }
+ 
+@@ -85,33 +85,33 @@ void main()
+         // set BG priority and mosaic flags for transparent pixels
+ 
+         if (uOAM[fSpriteIndex].Mosaic)
+-            flags.g = 1;
++            flags.g = 1.0;
+ 
+-        flags.a = float(uOAM[fSpriteIndex].BGPrio) / 255;
++        flags.a = float(uOAM[fSpriteIndex].BGPrio) / 255.0;
+ 
+-        oColor = vec4(0);
++        oColor = vec4(0.0);
+         oFlags = flags;
+         return;
+     }
+ 
+     if (uOAM[fSpriteIndex].Type == 3)
+     {
+-        coord += (ivec2(uOAM[fSpriteIndex].TileOffset) >> ivec2(1, 8));
++        coord += vec2(ivec2(uOAM[fSpriteIndex].TileOffset) >> ivec2(1, 8));
+         coord *= (1.0/128.0);
+-        col = texture(Capture256Tex, vec3(fract(coord), uOAM[fSpriteIndex].TileStride));
++        col = texture(Capture256Tex, vec3(fract(coord), float(uOAM[fSpriteIndex].TileStride)));
+     }
+     else if (uOAM[fSpriteIndex].Type == 4)
+     {
+-        coord += (ivec2(uOAM[fSpriteIndex].TileOffset) >> ivec2(1, 9));
++        coord += vec2(ivec2(uOAM[fSpriteIndex].TileOffset) >> ivec2(1, 9));
+         coord *= (1.0/256.0);
+-        col = texture(Capture256Tex, vec3(fract(coord), uOAM[fSpriteIndex].TileStride));
++        col = texture(Capture256Tex, vec3(fract(coord), float(uOAM[fSpriteIndex].TileStride)));
+     }
+     else
+     {
+         col = GetSpritePixel(fSpriteIndex, coord);
+     }
+ 
+-    if (col.a == 0) discard;
++    if (col.a == 0.0) discard;
+ 
+     // oFlags:
+     // r = sprite blending flag
+@@ -123,26 +123,26 @@ void main()
+     {
+         // OBJ window
+         // OBJ mosaic doesn't apply to "OBJ window" sprites
+-        flags.b = 1;
++        flags.b = 1.0;
+     }
+     else
+     {
+         if (uOAM[fSpriteIndex].OBJMode == 1)
+         {
+             // semi-transparent sprite
+-            flags.r = 1.0 / 255;
++            flags.r = 1.0 / 255.0;
+         }
+         else if (uOAM[fSpriteIndex].OBJMode == 3)
+         {
+             // bitmap sprite
+-            col.a = float(uOAM[fSpriteIndex].PalOffset) / 31;
+-            flags.r = 2.0 / 255;
++            col.a = float(uOAM[fSpriteIndex].PalOffset) / 31.0;
++            flags.r = 2.0 / 255.0;
+         }
+ 
+         if (uOAM[fSpriteIndex].Mosaic)
+-            flags.g = 1;
++            flags.g = 1.0;
+ 
+-        flags.a = float(uOAM[fSpriteIndex].BGPrio) / 255;
++        flags.a = float(uOAM[fSpriteIndex].BGPrio) / 255.0;
+     }
+ 
+     oColor = col;
+diff --git a/src/OpenGL_shaders/2DSpritePreFS.glsl b/src/OpenGL_shaders/2DSpritePreFS.glsl
+index 82aa6888..6e28317e 100644
+--- a/src/OpenGL_shaders/2DSpritePreFS.glsl
++++ b/src/OpenGL_shaders/2DSpritePreFS.glsl
+@@ -29,7 +29,7 @@ layout(std140) uniform ubSpriteConfig
+ flat in int fSpriteIndex;
+ smooth in vec2 fTexcoord;
+ 
+-out vec4 oColor;
++OUT_LOCATION(0) out vec4 oColor;
+ 
+ vec4 GetOBJPalEntry(int pal, int id)
+ {
+@@ -77,7 +77,7 @@ vec4 GetSpritePixel(int sprite, ivec2 coord)
+         col += uOAM[sprite].PalOffset;
+ 
+         ret = GetOBJPalEntry(0, col);
+-        ret.a = ((col & 0xF) == 0) ? 0 : 1;
++        ret.a = ((col & 0xF) == 0) ? 0.0 : 1.0;
+     }
+     else if (uOAM[sprite].Type == 1)
+     {
+@@ -92,7 +92,7 @@ vec4 GetSpritePixel(int sprite, ivec2 coord)
+         int col = VRAMRead8(tileoffset);
+ 
+         ret = GetOBJPalEntry(uOAM[sprite].PalOffset, col);
+-        ret.a = (col == 0) ? 0 : 1;
++        ret.a = (col == 0) ? 0.0 : 1.0;
+     }
+     else //if (uOAM[sprite].Type == 2)
+     {
+@@ -104,9 +104,9 @@ vec4 GetSpritePixel(int sprite, ivec2 coord)
+ 
+         int col = VRAMRead16(tileoffset);
+ 
+-        ret.r = float((col << 1) & 0x3E) / 63;
+-        ret.g = float((col >> 4) & 0x3E) / 63;
+-        ret.b = float((col >> 9) & 0x3E) / 63;
++        ret.r = float((col << 1) & 0x3E) / 63.0;
++        ret.g = float((col >> 4) & 0x3E) / 63.0;
++        ret.b = float((col >> 9) & 0x3E) / 63.0;
+         ret.a = float(col >> 15);
+     }
+ 
+diff --git a/src/OpenGL_shaders/2DSpritePreVS.glsl b/src/OpenGL_shaders/2DSpritePreVS.glsl
+index 1eee5f63..bae651b9 100644
+--- a/src/OpenGL_shaders/2DSpritePreVS.glsl
++++ b/src/OpenGL_shaders/2DSpritePreVS.glsl
+@@ -33,10 +33,10 @@ void main()
+ {
+     ivec2 sprpos = ivec2((vSpriteIndex & 0xF) * 64, (vSpriteIndex >> 4) * 64);
+     ivec2 sprsize = uOAM[vSpriteIndex].Size;
+-    vec2 vtxpos = vec2(sprpos) + (vPosition * vec2(sprsize));
+-    vec2 fbsize = vec2(1024, 512);
++    vec2 vtxpos = vec2(sprpos) + (vec2(vPosition) * vec2(sprsize));
++    vec2 fbsize = vec2(1024.0, 512.0);
+ 
+-    gl_Position = vec4(((vtxpos * 2) / fbsize) - 1, 0, 1);
++    gl_Position = vec4(((vtxpos * 2.0) / fbsize) - 1.0, 0.0, 1.0);
+     fSpriteIndex = vSpriteIndex;
+-    fTexcoord = vPosition * vec2(sprsize);
++    fTexcoord = vec2(vPosition) * vec2(sprsize);
+ }
+diff --git a/src/OpenGL_shaders/2DSpriteVS.glsl b/src/OpenGL_shaders/2DSpriteVS.glsl
+index c72309a3..6f4df497 100644
+--- a/src/OpenGL_shaders/2DSpriteVS.glsl
++++ b/src/OpenGL_shaders/2DSpriteVS.glsl
+@@ -34,12 +34,12 @@ smooth out vec2 fTexcoord;
+ void main()
+ {
+     vec2 sprsize = vec2(uOAM[vSpriteIndex].BoundSize);
+-    vec2 fbsize = vec2(256, 192);
++    vec2 fbsize = vec2(256.0, 192.0);
+ 
+     int totalprio = (uOAM[vSpriteIndex].BGPrio * 128) + vSpriteIndex;
+     float z = float(totalprio) / 512.0;
+-    gl_Position = vec4(((vec2(vPosition) * 2) / fbsize) - 1, z, 1);
+-    fPosition = vPosition;
++    gl_Position = vec4(((vec2(vPosition) * 2.0) / fbsize) - 1.0, z, 1.0);
++    fPosition = vec2(vPosition);
+     fSpriteIndex = vSpriteIndex;
+ 
+     if (uOAM[vSpriteIndex].Rotscale == -1)
+@@ -48,5 +48,5 @@ void main()
+         fTexcoord = mix(tmp, (sprsize - tmp), uOAM[vSpriteIndex].Flip);
+     }
+     else
+-        fTexcoord = (vec2(vTexcoord) * sprsize) - (sprsize / 2);
++        fTexcoord = (vec2(vTexcoord) * sprsize) - (sprsize / 2.0);
+ }
+diff --git a/src/OpenGL_shaders/3DClearBitmapFS.glsl b/src/OpenGL_shaders/3DClearBitmapFS.glsl
+index 3b20fb82..0f039c37 100644
+--- a/src/OpenGL_shaders/3DClearBitmapFS.glsl
++++ b/src/OpenGL_shaders/3DClearBitmapFS.glsl
+@@ -8,21 +8,21 @@ uniform uint uOpaquePolyID;
+ 
+ smooth in vec2 fTexcoord;
+ 
+-out vec4 oColor;
+-out vec4 oAttr;
++OUT_LOCATION(0) out vec4 oColor;
++OUT_LOCATION(1) out vec4 oAttr;
+ 
+ void main()
+ {
+     vec2 pos = fTexcoord + uClearBitmapOffset;
+ 
+-    vec4 color = vec4(texture(ClearBitmapColor, pos)) / vec4(63,63,63,31);
++    vec4 color = vec4(texture(ClearBitmapColor, pos)) / vec4(63.0, 63.0, 63.0, 31.0);
+     uint depth = texture(ClearBitmapDepth, pos).r;
+     float fdepth = float(depth & 0xFFFFFFu) / 16777216.0;
+ 
+     oColor = color;
+     oAttr.r = float(uOpaquePolyID) / 63.0;
+-    oAttr.g = 0;
++    oAttr.g = 0.0;
+     oAttr.b = float(depth >> 24);
+-    oAttr.a = 1;
++    oAttr.a = 1.0;
+     gl_FragDepth = fdepth;
+ }
+diff --git a/src/OpenGL_shaders/3DClearFS.glsl b/src/OpenGL_shaders/3DClearFS.glsl
+index 1115fc51..0c5ddb69 100644
+--- a/src/OpenGL_shaders/3DClearFS.glsl
++++ b/src/OpenGL_shaders/3DClearFS.glsl
+@@ -4,14 +4,14 @@ uniform uvec4 uColor;
+ uniform uint uOpaquePolyID;
+ uniform uint uFogFlag;
+ 
+-out vec4 oColor;
+-out vec4 oAttr;
++OUT_LOCATION(0) out vec4 oColor;
++OUT_LOCATION(1) out vec4 oAttr;
+ 
+ void main()
+ {
+     oColor = vec4(uColor).rgba / 31.0;
+     oAttr.r = float(uOpaquePolyID) / 63.0;
+-    oAttr.g = 0;
++    oAttr.g = 0.0;
+     oAttr.b = float(uFogFlag);
+-    oAttr.a = 1;
++    oAttr.a = 1.0;
+ }
+diff --git a/src/OpenGL_shaders/3DFinalPassEdgeFS.glsl b/src/OpenGL_shaders/3DFinalPassEdgeFS.glsl
+index d98b7e16..0de906a1 100644
+--- a/src/OpenGL_shaders/3DFinalPassEdgeFS.glsl
++++ b/src/OpenGL_shaders/3DFinalPassEdgeFS.glsl
+@@ -15,7 +15,7 @@ layout(std140) uniform uConfig
+     int uFogShift;
+ };
+ 
+-out vec4 oColor;
++OUT_LOCATION(0) out vec4 oColor;
+ 
+ // make up for crapo zbuffer precision
+ bool isless(float a, float b)
+@@ -42,13 +42,13 @@ void main()
+     ivec2 coord = ivec2(gl_FragCoord.xy);
+     int scale = 1;//int(uScreenSize.x / 256);
+ 
+-    vec4 ret = vec4(0,0,0,0);
++    vec4 ret = vec4(0.0, 0.0, 0.0, 0.0);
+     vec4 depth = texelFetch(DepthBuffer, coord, 0);
+     vec4 attr = texelFetch(AttrBuffer, coord, 0);
+ 
+     int polyid = int(attr.r * 63.0);
+ 
+-    if (attr.g != 0)
++    if (attr.g != 0.0)
+     {
+         vec4 depthU = texelFetch(DepthBuffer, coord + ivec2(0,-scale), 0);
+         vec4 attrU = texelFetch(AttrBuffer, coord + ivec2(0,-scale), 0);
+@@ -72,7 +72,7 @@ void main()
+             if ((uDispCnt & (1<<4)) != 0)
+             ret.a = 0.5;
+             else
+-            ret.a = 1;
++            ret.a = 1.0;
+         }
+     }
+ 
+diff --git a/src/OpenGL_shaders/3DFinalPassFogFS.glsl b/src/OpenGL_shaders/3DFinalPassFogFS.glsl
+index 1c0e350c..e8d0673e 100644
+--- a/src/OpenGL_shaders/3DFinalPassFogFS.glsl
++++ b/src/OpenGL_shaders/3DFinalPassFogFS.glsl
+@@ -15,7 +15,7 @@ layout(std140) uniform uConfig
+     int uFogShift;
+ };
+ 
+-out vec4 oColor;
++OUT_LOCATION(0) out vec4 oColor;
+ 
+ vec4 CalculateFog(float depth)
+ {
+@@ -52,11 +52,11 @@ void main()
+ {
+     ivec2 coord = ivec2(gl_FragCoord.xy);
+ 
+-    vec4 ret = vec4(0,0,0,0);
++    vec4 ret = vec4(0.0, 0.0, 0.0, 0.0);
+     vec4 depth = texelFetch(DepthBuffer, coord, 0);
+     vec4 attr = texelFetch(AttrBuffer, coord, 0);
+ 
+-    if (attr.b != 0) ret = CalculateFog(depth.r);
++    if (attr.b != 0.0) ret = CalculateFog(depth.r);
+ 
+     oColor = ret;
+ }
+diff --git a/src/OpenGL_shaders/3DRenderFS.glsl b/src/OpenGL_shaders/3DRenderFS.glsl
+index cb7ad07e..14a4c5a5 100644
+--- a/src/OpenGL_shaders/3DRenderFS.glsl
++++ b/src/OpenGL_shaders/3DRenderFS.glsl
+@@ -26,8 +26,8 @@ flat in ivec3 fPolygonAttr;
+ smooth in float fZ;
+ #endif
+ 
+-out vec4 oColor;
+-out vec4 oAttr;
++OUT_LOCATION(0) out vec4 oColor;
++OUT_LOCATION(1) out vec4 oAttr;
+ 
+ vec4 FinalColor()
+ {
+@@ -40,7 +40,7 @@ vec4 FinalColor()
+         if ((uDispCnt & (1<<1)) == 0)
+         {
+             // toon
+-            vec3 tooncolor = uToonColors[int(vcol.r * 31)].rgb;
++            vec3 tooncolor = uToonColors[int(vcol.r * 31.0)].rgb;
+             vcol.rgb = tooncolor;
+         }
+         else
+@@ -57,10 +57,10 @@ vec4 FinalColor()
+     }
+     else
+     {
+-        vec3 texcoord = vec3(fTexcoord, fPolygonAttr.y);
++        vec3 texcoord = vec3(fTexcoord, float(fPolygonAttr.y));
+         vec4 tcol;
+         if (fPolygonAttr.z == 0)
+-            tcol = vec4(texture(CurTexture, texcoord)) / vec4(63,63,63,31);
++            tcol = vec4(texture(CurTexture, texcoord)) / vec4(63.0, 63.0, 63.0, 31.0);
+         else if (fPolygonAttr.z == 1)
+             tcol = texture(Capture128Texture, texcoord);
+         else
+@@ -83,7 +83,7 @@ vec4 FinalColor()
+     {
+         if ((uDispCnt & (1<<1)) != 0)
+         {
+-            vec3 tooncolor = uToonColors[int(vcol.r * 31)].rgb;
++            vec3 tooncolor = uToonColors[int(vcol.r * 31.0)].rgb;
+             col.rgb = min(col.rgb + tooncolor, 1.0);
+         }
+     }
+@@ -95,7 +95,7 @@ void main()
+ {
+     if (uRenderMode == 2)
+     {
+-        oColor = vec4(0,0,0,1);
++        oColor = vec4(0.0, 0.0, 0.0, 1.0);
+     }
+     else
+     {
+@@ -103,21 +103,21 @@ void main()
+         if (uRenderMode == 0)
+         {
+             // opaque pixels
+-            if (col.a < 30.5/31) discard;
++            if (col.a < 30.5/31.0) discard;
+ 
+             oAttr.r = float((fPolygonAttr.x >> 24) & 0x3F) / 63.0;
+-            oAttr.g = 0;
++            oAttr.g = 0.0;
+             oAttr.b = float((fPolygonAttr.x >> 15) & 0x1);
+-            oAttr.a = 1;
++            oAttr.a = 1.0;
+         }
+         else
+         {
+             // translucent pixels
+-            if (col.a < 0.5/31) discard;
+-            if (col.a >= 30.5/31) discard;
++            if (col.a < 0.5/31.0) discard;
++            if (col.a >= 30.5/31.0) discard;
+ 
+-            oAttr.b = 0;
+-            oAttr.a = 1;
++            oAttr.b = 0.0;
++            oAttr.a = 1.0;
+         }
+ 
+         oColor = col;
+diff --git a/src/OpenGL_shaders/3DRenderVS.glsl b/src/OpenGL_shaders/3DRenderVS.glsl
+index 4942221a..2e49a8b1 100644
+--- a/src/OpenGL_shaders/3DRenderVS.glsl
++++ b/src/OpenGL_shaders/3DRenderVS.glsl
+@@ -34,23 +34,23 @@ void main()
+     fpos.xy = (((vec2(vPosition.xy) ) * 2.0) / uScreenSize) - 1.0;
+ #ifdef WBuffer
+     fZ = float(vPosition.z << zshift) / 16777216.0;
+-    fpos.z = 0;
++    fpos.z = 0.0;
+ #else
+     fpos.z = (float(vPosition.z << zshift) / 8388608.0) - 1.0;
+ #endif
+-    fpos.w = float(vPosition.w) / 65536.0f;
++    fpos.w = float(vPosition.w) / 65536.0;
+     fpos.xyz *= fpos.w;
+ 
+     int texwidth = vPolygonAttr.z & 0xFFFF;
+     int texheight = (vPolygonAttr.z >> 16) & 0xFFFF;
+-    vec2 texfactor = 1.0 / (16 * vec2(texwidth, texheight));
++    vec2 texfactor = 1.0 / (16.0 * vec2(texwidth, texheight));
+ 
+     vec2 texcoord = vec2(vTexcoord);
+-    int capyoffset = vPolygonAttr.y >> 16;
++    int capyoffset = (vPolygonAttr.y >> 16) & 0xFFFF;
+     int attrz = 0;
+-    if (capyoffset != -1)
++    if (capyoffset != 0xFFFF)
+     {
+-        texcoord.y += capyoffset;
++        texcoord.y += float(capyoffset);
+         if (texwidth == 128)
+             attrz = 1;
+         else
+diff --git a/src/OpenGL_shaders/CaptureDownscaleFS.glsl b/src/OpenGL_shaders/CaptureDownscaleFS.glsl
+index 19e8cbc6..f8330968 100644
+--- a/src/OpenGL_shaders/CaptureDownscaleFS.glsl
++++ b/src/OpenGL_shaders/CaptureDownscaleFS.glsl
+@@ -5,11 +5,11 @@ uniform int uInputLayer;
+ 
+ smooth in vec2 fTexcoord;
+ 
+-out vec4 oColor;
++OUT_LOCATION(0) out vec4 oColor;
+ 
+ void main()
+ {
+-    ivec4 col = ivec4(texture(InputTex, vec3(fTexcoord, uInputLayer)) * 255.0);
++    ivec4 col = ivec4(texture(InputTex, vec3(fTexcoord, float(uInputLayer))) * 255.0);
+     oColor.rgb = vec3(col.rgb >> 3) / 31.0;
+-    oColor.a = (col.a>0) ? 1 : 0;
++    oColor.a = (col.a > 0) ? 1.0 : 0.0;
+ }
+diff --git a/src/OpenGL_shaders/CaptureDownscaleVS.glsl b/src/OpenGL_shaders/CaptureDownscaleVS.glsl
+index 62ed543c..48de9d71 100644
+--- a/src/OpenGL_shaders/CaptureDownscaleVS.glsl
++++ b/src/OpenGL_shaders/CaptureDownscaleVS.glsl
+@@ -6,6 +6,6 @@ smooth out vec2 fTexcoord;
+ 
+ void main()
+ {
+-    gl_Position = vec4((vPosition * 2) - 1, 0, 1);
++    gl_Position = vec4((vPosition * 2.0) - 1.0, 0.0, 1.0);
+     fTexcoord = vPosition;
+ }
+diff --git a/src/OpenGL_shaders/CaptureFS.glsl b/src/OpenGL_shaders/CaptureFS.glsl
+index ba31f873..792e7959 100644
+--- a/src/OpenGL_shaders/CaptureFS.glsl
++++ b/src/OpenGL_shaders/CaptureFS.glsl
+@@ -17,7 +17,7 @@ layout(std140) uniform ubCaptureConfig
+ 
+ smooth in vec4 fTexcoord;
+ 
+-out vec4 oColor;
++OUT_LOCATION(0) out vec4 oColor;
+ 
+ float GetSrcAPos(float line)
+ {
+@@ -31,7 +31,7 @@ float GetSrcAPos(float line)
+ void main()
+ {
+     vec2 coordA = fTexcoord.xy;
+-    vec3 coordB = vec3(fTexcoord.xw, uSrcBLayer);
++    vec3 coordB = vec3(fTexcoord.xw, float(uSrcBLayer));
+     ivec4 cap_out;
+ 
+     // apply scroll for 3D layer, if we're capturing that
+diff --git a/src/OpenGL_shaders/CaptureVS.glsl b/src/OpenGL_shaders/CaptureVS.glsl
+index e6564597..3e5aab5d 100644
+--- a/src/OpenGL_shaders/CaptureVS.glsl
++++ b/src/OpenGL_shaders/CaptureVS.glsl
+@@ -20,8 +20,8 @@ smooth out vec4 fTexcoord;
+ void main()
+ {
+     vec2 pos = vec2(vPosition) * uInvCaptureSize.xx;
+-    gl_Position = vec4((pos * 2) - 1, 0, 1);
+-    fTexcoord.xy = vec2(vTexcoord) / vec2(256,192);
+-    fTexcoord.z = vTexcoord.y;
++    gl_Position = vec4((pos * 2.0) - 1.0, 0.0, 1.0);
++    fTexcoord.xy = vec2(vTexcoord) / vec2(256.0, 192.0);
++    fTexcoord.z = float(vTexcoord.y);
+     fTexcoord.w = float(vTexcoord.y + uSrcBOffset) / 256.0;
+ }
+diff --git a/src/OpenGL_shaders/FinalPassFS.glsl b/src/OpenGL_shaders/FinalPassFS.glsl
+index bfbb2d93..8693cff5 100644
+--- a/src/OpenGL_shaders/FinalPassFS.glsl
++++ b/src/OpenGL_shaders/FinalPassFS.glsl
+@@ -20,8 +20,8 @@ layout(std140) uniform ubFinalPassConfig
+ 
+ smooth in vec3 fTexcoord;
+ 
+-out vec4 oTopColor;
+-out vec4 oBottomColor;
++OUT_LOCATION(0) out vec4 oTopColor;
++OUT_LOCATION(1) out vec4 oBottomColor;
+ 
+ ivec3 MasterBrightness(ivec3 color, int brightmode, int evy)
+ {
+@@ -41,8 +41,8 @@ ivec3 MasterBrightness(ivec3 color, int brightmode, int evy)
+ 
+ void main()
+ {
+-    ivec4 col_main = ivec4(texture(MainInputTexA, fTexcoord.xy, 0) * 255.0) >> 2;
+-    ivec4 col_sub = ivec4(texture(MainInputTexB, fTexcoord.xy, 0) * 255.0) >> 2;
++    ivec4 col_main = ivec4(texture(MainInputTexA, fTexcoord.xy, 0.0) * 255.0) >> 2;
++    ivec4 col_sub = ivec4(texture(MainInputTexB, fTexcoord.xy, 0.0) * 255.0) >> 2;
+ 
+     ivec3 output_main, output_sub;
+ 
+@@ -59,7 +59,7 @@ void main()
+     else
+     {
+         // VRAM display / mainmem FIFO
+-        output_main = ivec3(texture(AuxInputTex, vec3(fTexcoord.xz, uAuxLayer)).rgb * uAuxColorFactor);
++        output_main = ivec3(texture(AuxInputTex, vec3(fTexcoord.xz, float(uAuxLayer))).rgb * uAuxColorFactor);
+     }
+ 
+     if (uDispModeB == 0)
+@@ -81,7 +81,7 @@ void main()
+     output_main = (output_main << 2) | (output_main >> 6);
+     output_sub = (output_sub << 2) | (output_sub >> 6);
+ 
+-    int line = int(fTexcoord.y * 192);
++    int line = int(fTexcoord.y * 192.0);
+     bool swapbit = uScreenSwap[line>>2][line&0x3];
+ 
+     if (!swapbit)
+diff --git a/src/OpenGL_shaders/FinalPassVS.glsl b/src/OpenGL_shaders/FinalPassVS.glsl
+index 230a917f..4bf093fe 100644
+--- a/src/OpenGL_shaders/FinalPassVS.glsl
++++ b/src/OpenGL_shaders/FinalPassVS.glsl
+@@ -20,6 +20,6 @@ smooth out vec3 fTexcoord;
+ 
+ void main()
+ {
+-    gl_Position = vec4(vPosition, 0, 1);
+-    fTexcoord = (vPosition.xyy + 1) * vec3(0.5, 0.5, 0.375);
++    gl_Position = vec4(vPosition, 0.0, 1.0);
++    fTexcoord = (vPosition.xyy + 1.0) * vec3(0.5, 0.5, 0.375);
+ }

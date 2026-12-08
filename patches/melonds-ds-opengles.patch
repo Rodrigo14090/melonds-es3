@@ -1,0 +1,1416 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 30aefe15..e02ab226 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -60,7 +60,7 @@ option(ENABLE_JIT "Enable JIT support. Not supported on all platforms." ${DEFAUL
+ # Defining ENABLE_JIT_ISSET makes cmake_dependent_option honor our value verbatim.
+ set(ENABLE_JIT_ISSET "${ENABLE_JIT}")
+ 
+-if (ANDROID OR IOS)
++if (IOS)
+     message(STATUS "OpenGL is disabled by default on this platform.")
+     set(DEFAULT_ENABLE_OPENGL OFF)
+ else ()
+@@ -68,28 +68,27 @@ else ()
+ endif ()
+ 
+ if (ANDROID)
+-    set(DEFAULT_OPENGL_PROFILE OpenGLES2)
++    set(DEFAULT_OPENGL_PROFILE OpenGLES32)
+ else ()
+     set(DEFAULT_OPENGL_PROFILE OpenGL)
+ endif ()
+ option(ENABLE_OPENGL "Enable OpenGL support. Not supported on all platforms; defaults to OFF in such case." ${DEFAULT_ENABLE_OPENGL})
+ set(ENABLE_OGLRENDERER ${ENABLE_OPENGL})
+-set(OPENGL_PROFILE ${DEFAULT_OPENGL_PROFILE} CACHE STRING "OpenGL profile to use if OpenGL is enabled. Valid values are 'OpenGL', 'OpenGLES2', 'OpenGLES3', 'OpenGLES31', and 'OpenGLES32'.")
+-set_property(CACHE OPENGL_PROFILE PROPERTY STRINGS OpenGL OpenGLES2 OpenGLES3)
++set(OPENGL_PROFILE ${DEFAULT_OPENGL_PROFILE} CACHE STRING "OpenGL profile to use if OpenGL is enabled. Valid values are 'OpenGL', 'OpenGLES3', 'OpenGLES31', and 'OpenGLES32'.")
++set_property(CACHE OPENGL_PROFILE PROPERTY STRINGS OpenGL OpenGLES3 OpenGLES31 OpenGLES32)
+ 
+-if (ENABLE_OPENGL AND (NOT OPENGL_PROFILE STREQUAL "OpenGL"))
+-    message(FATAL_ERROR "melonDS does not support OpenGL ES yet")
++if (ENABLE_OPENGL AND (OPENGL_PROFILE STREQUAL "OpenGLES2"))
++    message(FATAL_ERROR "melonDS requires at least OpenGL ES 3.0 (OpenGLES3, OpenGLES31, or OpenGLES32)")
+ endif()
+ 
+-if (APPLE)
+-    # Apple's OpenGL stops at 4.1, but melonDS's compute renderer needs 4.3
+-    # (its shaders are "#version 430 core").
+-    # Turn this on if a translation layer ever provides OpenGL 4.3 on Apple platforms.
++if (APPLE OR OPENGL_PROFILE STREQUAL "OpenGLES3" OR OPENGL_PROFILE STREQUAL "OpenGLES31")
++    # Apple's OpenGL stops at 4.1, and OpenGL ES < 3.2 lacks texture buffers / uimageBuffer
++    # needed by melonDS's compute renderer.
+     set(DEFAULT_ENABLE_COMPUTE_RENDERER OFF)
+ else ()
+     set(DEFAULT_ENABLE_COMPUTE_RENDERER ON)
+ endif ()
+-option(ENABLE_COMPUTE_RENDERER "Offer melonDS's compute-shader 3D renderer as a render mode. Needs OpenGL 4.3." ${DEFAULT_ENABLE_COMPUTE_RENDERER})
++option(ENABLE_COMPUTE_RENDERER "Offer melonDS's compute-shader 3D renderer as a render mode. Needs OpenGL 4.3 or OpenGL ES 3.2." ${DEFAULT_ENABLE_COMPUTE_RENDERER})
+ 
+ if (ANDROID)
+     if (NOT ANDROID_PLATFORM)
+@@ -104,7 +103,9 @@ include(cmake/FetchDependencies.cmake)
+ include(cmake/ConfigureFeatures.cmake)
+ include(cmake/ConfigureDependencies.cmake)
+ 
+-set(MELONDSDS_NAME "${CMAKE_PROJECT_NAME}")
++set(MELONDSDS_CORE_NAME "${CMAKE_PROJECT_NAME}" CACHE STRING "Human-readable libretro core name (library_name / corename).")
++set(MELONDSDS_LIB_NAME "melondsds_libretro" CACHE STRING "Base filename for the libretro core binary and .info file (without extension).")
++set(MELONDSDS_NAME "${MELONDSDS_CORE_NAME}")
+ if ("${CMAKE_BUILD_TYPE}" STREQUAL "Release")
+     set(MELONDSDS_VERSION "${CMAKE_PROJECT_VERSION}")
+ elseif ("${CMAKE_BUILD_TYPE}" STREQUAL "RelWithDebInfo")
+@@ -116,7 +117,7 @@ else ()
+ endif()
+ 
+ message(STATUS "${MELONDSDS_NAME} version string: '${MELONDSDS_VERSION}'")
+-configure_file("${CMAKE_SOURCE_DIR}/melondsds_libretro.info.in" "${CMAKE_CURRENT_BINARY_DIR}/melondsds_libretro.info")
++configure_file("${CMAKE_SOURCE_DIR}/melondsds_libretro.info.in" "${CMAKE_CURRENT_BINARY_DIR}/${MELONDSDS_LIB_NAME}.info")
+ 
+ # Formerly off by default due to a bug that has since been fixed.
+ # This option may be removed in the future.
+diff --git a/cmake/ConfigureFeatures.cmake b/cmake/ConfigureFeatures.cmake
+index 0cff7ea8..5cea8e3b 100644
+--- a/cmake/ConfigureFeatures.cmake
++++ b/cmake/ConfigureFeatures.cmake
+@@ -60,9 +60,9 @@ if (ENABLE_OPENGL)
+     elseif (OPENGL_PROFILE STREQUAL "OpenGLES3")
+         find_package(OpenGLES OPTIONAL_COMPONENTS V3)
+     elseif (OPENGL_PROFILE STREQUAL "OpenGLES31")
+-        find_package(OpenGLES OPTIONAL_COMPONENTS V31)
++        find_package(OpenGLES OPTIONAL_COMPONENTS V3 V31)
+     elseif (OPENGL_PROFILE STREQUAL "OpenGLES32")
+-        find_package(OpenGLES OPTIONAL_COMPONENTS V32)
++        find_package(OpenGLES OPTIONAL_COMPONENTS V3 V31 V32)
+     else()
+         get_property(OpenGLProfiles CACHE OPENGL_PROFILE PROPERTY STRINGS)
+         message(FATAL_ERROR "Expected an OpenGL profile in '${OpenGLProfiles}', got '${OPENGL_PROFILE}'")
+@@ -93,11 +93,14 @@ if (ENABLE_OPENGL)
+ 
+     if (OpenGLES_V31_FOUND)
+         set(HAVE_OPENGLES ON)
++        set(HAVE_OPENGLES3 ON)
+         set(HAVE_OPENGLES31 ON)
+     endif ()
+ 
+     if (OpenGLES_V32_FOUND)
+         set(HAVE_OPENGLES ON)
++        set(HAVE_OPENGLES3 ON)
++        set(HAVE_OPENGLES31 ON)
+         set(HAVE_OPENGLES32 ON)
+     endif ()
+ 
+@@ -114,7 +117,7 @@ else()
+     set(ENABLE_OPENGL OFF CACHE BOOL "Enable OpenGL renderer" FORCE)
+ endif()
+ 
+-if (ENABLE_COMPUTE_RENDERER AND HAVE_OPENGL AND NOT HAVE_OPENGLES)
++if (ENABLE_COMPUTE_RENDERER AND (HAVE_OPENGL OR HAVE_OPENGLES32))
+     # melonDS always compiles GPU3D_Compute.cpp into its core target when ENABLE_OGLRENDERER is on,
+     # and GLRenderer's constructor refers to ComputeRenderer3D,
+     # so the compute renderer can't be left out of the binary without patching melonDS.
+@@ -242,7 +245,7 @@ function(add_common_definitions TARGET)
+     endif ()
+ 
+     if (HAVE_OPENGLES)
+-        target_compile_definitions(${TARGET} PUBLIC HAVE_OPENGLES)
++        target_compile_definitions(${TARGET} PUBLIC HAVE_OPENGLES OGLRENDERER_ENABLED ENABLE_OGLRENDERER GL_GLES_PROTOTYPES=0)
+     endif ()
+ 
+     if (HAVE_OPENGLES1)
+diff --git a/cmake/libretro-common.cmake b/cmake/libretro-common.cmake
+index 0487266b..144a4b34 100644
+--- a/cmake/libretro-common.cmake
++++ b/cmake/libretro-common.cmake
+@@ -108,14 +108,13 @@ endif ()
+ 
+ if (HAVE_OPENGLES3 OR HAVE_OPENGLES31 OR HAVE_OPENGLES32)
+     target_sources(libretro-common PRIVATE ${libretro-common_SOURCE_DIR}/glsym/glsym_es3.c)
+-endif()
+-
+-if (HAVE_OPENGLES31)
+-    target_include_directories(libretro-common PUBLIC SYSTEM ${OpenGLES_V31_INCLUDE_DIR})
+-elseif (HAVE_OPENGLES32)
+-    target_include_directories(libretro-common PUBLIC SYSTEM ${OpenGLES_V32_INCLUDE_DIR})
+-else()
+-    target_include_directories(libretro-common PUBLIC SYSTEM ${OpenGLES_V3_INCLUDE_DIR})
++    if (HAVE_OPENGLES32)
++        target_include_directories(libretro-common PUBLIC SYSTEM ${OpenGLES_V32_INCLUDE_DIR})
++    elseif (HAVE_OPENGLES31)
++        target_include_directories(libretro-common PUBLIC SYSTEM ${OpenGLES_V31_INCLUDE_DIR})
++    else()
++        target_include_directories(libretro-common PUBLIC SYSTEM ${OpenGLES_V3_INCLUDE_DIR})
++    endif()
+ endif()
+ 
+ if (NOT HAVE_STRL)
+diff --git a/melondsds_libretro.info.in b/melondsds_libretro.info.in
+index 44a7f6bc..693cd896 100644
+--- a/melondsds_libretro.info.in
++++ b/melondsds_libretro.info.in
+@@ -25,7 +25,7 @@ is_experimental = "false"
+ libretro_saves = "true"
+ load_subsystem = "true"
+ needs_fullpath = "false"
+-required_hw_api = "OpenGL Core >= 3.2 (>= 4.3 for the compute renderer)"
++required_hw_api = "OpenGL Core >= 3.2 (>= 4.3 for the compute renderer) or OpenGL ES >= 3.2"
+ savestate = "true"
+ savestate_features = "serialized"
+ single_purpose = "false"
+diff --git a/src/libretro/CMakeLists.txt b/src/libretro/CMakeLists.txt
+index d8b10620..1ad89662 100644
+--- a/src/libretro/CMakeLists.txt
++++ b/src/libretro/CMakeLists.txt
+@@ -227,21 +227,18 @@ if (HAVE_OPENGL)
+     # is loaded at runtime through the frontend's get_proc_address.
+     # See PlatformOGLPrivate.h for details.
+     target_include_directories(melondsds_libretro SYSTEM PUBLIC "${OPENGL_INCLUDE_DIR}")
+-elseif (HAVE_OPENGLES1)
+-    target_link_libraries(melondsds_libretro PUBLIC OpenGLES::OpenGLESv1)
+-    target_include_directories(melondsds_libretro SYSTEM PUBLIC "${OpenGLES_V1_INCLUDE_DIR}")
+-elseif (HAVE_OPENGLES2)
+-    target_link_libraries(melondsds_libretro PUBLIC OpenGLES::OpenGLESv2)
+-    target_include_directories(melondsds_libretro SYSTEM PUBLIC "${OpenGLES_V2_INCLUDE_DIR}")
+-elseif (HAVE_OPENGLES3)
+-    target_link_libraries(melondsds_libretro PUBLIC OpenGLES::OpenGLESv3)
+-    target_include_directories(melondsds_libretro SYSTEM PUBLIC "${OpenGLES_V3_INCLUDE_DIR}")
+-elseif (HAVE_OPENGLES31)
+-    target_link_libraries(melondsds_libretro PUBLIC OpenGLES::OpenGLESv31)
+-    target_include_directories(melondsds_libretro SYSTEM PUBLIC "${OpenGLES_V31_INCLUDE_DIR}")
+ elseif (HAVE_OPENGLES32)
+-    target_link_libraries(melondsds_libretro PUBLIC OpenGLES::OpenGLESv32)
++    # OpenGL ES is likewise loaded at runtime via get_proc_address (GL_GLES_PROTOTYPES=0)
++    # so the core avoids hard-linking GLVND/driver-specific libGLESv2/v3 symbols.
+     target_include_directories(melondsds_libretro SYSTEM PUBLIC "${OpenGLES_V32_INCLUDE_DIR}")
++elseif (HAVE_OPENGLES31)
++    target_include_directories(melondsds_libretro SYSTEM PUBLIC "${OpenGLES_V31_INCLUDE_DIR}")
++elseif (HAVE_OPENGLES3)
++    target_include_directories(melondsds_libretro SYSTEM PUBLIC "${OpenGLES_V3_INCLUDE_DIR}")
++elseif (HAVE_OPENGLES2)
++    target_include_directories(melondsds_libretro SYSTEM PUBLIC "${OpenGLES_V2_INCLUDE_DIR}")
++elseif (HAVE_OPENGLES1)
++    target_include_directories(melondsds_libretro SYSTEM PUBLIC "${OpenGLES_V1_INCLUDE_DIR}")
+ endif ()
+ 
+ get_target_property(MELONDS_CORE_INTERFACE_DEFINITIONS core INTERFACE_COMPILE_DEFINITIONS)
+@@ -260,7 +257,10 @@ endif ()
+ 
+ 
+ # libretro cores do not start with "lib"
+-set_target_properties(melondsds_libretro PROPERTIES PREFIX "")
++set_target_properties(melondsds_libretro PROPERTIES
++    PREFIX ""
++    OUTPUT_NAME "${MELONDSDS_LIB_NAME}"
++)
+ 
+ # Some platforms or compilers don't use the expected suffixes for shared libraries
+ if (APPLE)
+diff --git a/src/libretro/PlatformOGLPrivate.h b/src/libretro/PlatformOGLPrivate.h
+index 8abec16d..ee6eda97 100644
+--- a/src/libretro/PlatformOGLPrivate.h
++++ b/src/libretro/PlatformOGLPrivate.h
+@@ -21,10 +21,22 @@
+ #define GL_SILENCE_DEPRECATION
+ #endif
+ 
++#if defined(HAVE_OPENGLES) && !defined(GL_GLES_PROTOTYPES)
++#define GL_GLES_PROTOTYPES 0
++#endif
++
+ #if defined(HAVE_OPENGL) || defined(HAVE_OPENGLES)
+ #include <glsym/glsym.h>
+ #endif
+ 
++#if defined(HAVE_OPENGLES)
++#if defined(HAVE_OPENGLES32)
++#include <GLES3/gl32.h>
++#elif defined(HAVE_OPENGLES31)
++#include <GLES3/gl31.h>
++#endif
++#endif
++
+ #ifndef GL_BUFFER
+ #define GL_BUFFER 0x82E0
+ #endif
+@@ -61,6 +73,10 @@
+ #define GL_SHADER_IMAGE_ACCESS_BARRIER_BIT 0x00000020
+ #endif
+ 
++#ifndef GL_TEXTURE_FETCH_BARRIER_BIT
++#define GL_TEXTURE_FETCH_BARRIER_BIT 0x00000008
++#endif
++
+ #ifndef GL_COMMAND_BARRIER_BIT
+ #define GL_COMMAND_BARRIER_BIT 0x00000040
+ #endif
+@@ -77,10 +93,18 @@
+ #define GL_TEXTURE_BUFFER 0x8C2A
+ #endif
+ 
++#ifndef GL_CLAMP_TO_BORDER
++#define GL_CLAMP_TO_BORDER 0x812D
++#endif
++
+ #ifndef GL_READ_ONLY
+ #define GL_READ_ONLY 0x88B8
+ #endif
+ 
++#ifndef GL_WRITE_ONLY
++#define GL_WRITE_ONLY 0x88B9
++#endif
++
+ #if defined(HAVE_OPENGL) && !defined(HAVE_OPENGLES)
+ // glsym.h doesn't have wrappers for OpenGL 1.x functions,
+ // so we define our own equivalents
+@@ -170,6 +194,7 @@ extern MDSGLSYMGLTEXSUBIMAGE2DPROC melondsds_glTexSubImage2D;
+ extern MDSGLSYMGLVIEWPORTPROC melondsds_glViewport;
+ 
+ extern const struct rglgen_sym_map melondsds_base_gl_symbol_map[];
++extern const struct rglgen_sym_map melondsds_desktop_gl_symbol_map[];
+ 
+ RETRO_END_DECLS
+ 
+@@ -214,24 +239,245 @@ RETRO_END_DECLS
+ #endif
+ 
+ #ifdef HAVE_OPENGLES
+-#define GL_UNSIGNED_SHORT_1_5_5_5_REV GL_UNSIGNED_SHORT_1_5_5_5_REV_EXT
+-#define GL_WRITE_ONLY GL_WRITE_ONLY_OES
+-#define GL_BGRA GL_BGRA_EXT
+-#define glBindFragDataLocation glBindFragDataLocationEXT
+-#define glClearDepth glClearDepthf
+-#define glColorMaski glColorMaskiEXT
+-#define glDepthRange glDepthRangef
+-#define glFramebufferTexture glFramebufferTextureEXT
+-#define glMapBuffer glMapBufferOES
++// Every OpenGL ES function is loaded dynamically at runtime through the frontend's
++// get_proc_address (with GL_GLES_PROTOTYPES=0) so the core does not hard-link against
++// libGLESv2/libGLESv3. This avoids GLVND vs vendor driver conflicts (e.g. libmali)
++// and lets a GLES 3.2 build load cleanly on devices that only expose GLES 3.0/3.1.
++
++#ifndef GL_ES_VERSION_3_1
++typedef void (GL_APIENTRYP PFNGLBINDIMAGETEXTUREPROC) (GLuint unit, GLuint texture, GLint level, GLboolean layered, GLint layer, GLenum access, GLenum format);
++typedef void (GL_APIENTRYP PFNGLDISPATCHCOMPUTEPROC) (GLuint num_groups_x, GLuint num_groups_y, GLuint num_groups_z);
++typedef void (GL_APIENTRYP PFNGLDISPATCHCOMPUTEINDIRECTPROC) (GLintptr indirect);
++typedef void (GL_APIENTRYP PFNGLMEMORYBARRIERPROC) (GLbitfield barriers);
++#endif
+ 
+-#ifndef GL_READ_ONLY
+-#define GL_READ_ONLY 0x88B8
++#ifndef GL_ES_VERSION_3_2
++typedef void (GL_APIENTRYP PFNGLCOLORMASKIPROC) (GLuint index, GLboolean r, GLboolean g, GLboolean b, GLboolean a);
++typedef void (GL_APIENTRYP PFNGLTEXBUFFERPROC) (GLenum target, GLenum internalformat, GLuint buffer);
++typedef void (GL_APIENTRYP PFNGLOBJECTLABELPROC) (GLenum identifier, GLuint name, GLsizei length, const GLchar *label);
++typedef void (GL_APIENTRYP PFNGLOBJECTPTRLABELPROC) (const void *ptr, GLsizei length, const GLchar *label);
+ #endif
+ 
+ RETRO_BEGIN_DECLS
+-void glDrawBuffer(GLenum buf);
++
++extern PFNGLACTIVETEXTUREPROC melondsds_glActiveTexture;
++extern PFNGLATTACHSHADERPROC melondsds_glAttachShader;
++extern PFNGLBINDATTRIBLOCATIONPROC melondsds_glBindAttribLocation;
++extern PFNGLBINDBUFFERPROC melondsds_glBindBuffer;
++extern PFNGLBINDBUFFERBASEPROC melondsds_glBindBufferBase;
++extern PFNGLBINDFRAMEBUFFERPROC melondsds_glBindFramebuffer;
++extern PFNGLBINDSAMPLERPROC melondsds_glBindSampler;
++extern PFNGLBINDTEXTUREPROC melondsds_glBindTexture;
++extern PFNGLBINDVERTEXARRAYPROC melondsds_glBindVertexArray;
++extern PFNGLBLENDCOLORPROC melondsds_glBlendColor;
++extern PFNGLBLENDEQUATIONSEPARATEPROC melondsds_glBlendEquationSeparate;
++extern PFNGLBLENDFUNCPROC melondsds_glBlendFunc;
++extern PFNGLBLENDFUNCSEPARATEPROC melondsds_glBlendFuncSeparate;
++extern PFNGLBLITFRAMEBUFFERPROC melondsds_glBlitFramebuffer;
++extern PFNGLBUFFERDATAPROC melondsds_glBufferData;
++extern PFNGLBUFFERSUBDATAPROC melondsds_glBufferSubData;
++extern PFNGLCHECKFRAMEBUFFERSTATUSPROC melondsds_glCheckFramebufferStatus;
++extern PFNGLCLEARPROC melondsds_glClear;
++extern PFNGLCLEARCOLORPROC melondsds_glClearColor;
++extern PFNGLCLEARDEPTHFPROC melondsds_glClearDepthf;
++extern PFNGLCLIENTWAITSYNCPROC melondsds_glClientWaitSync;
++extern PFNGLCOLORMASKPROC melondsds_glColorMask;
++extern PFNGLCOMPILESHADERPROC melondsds_glCompileShader;
++extern PFNGLCREATEPROGRAMPROC melondsds_glCreateProgram;
++extern PFNGLCREATESHADERPROC melondsds_glCreateShader;
++extern PFNGLCULLFACEPROC melondsds_glCullFace;
++extern PFNGLDELETEBUFFERSPROC melondsds_glDeleteBuffers;
++extern PFNGLDELETEFRAMEBUFFERSPROC melondsds_glDeleteFramebuffers;
++extern PFNGLDELETEPROGRAMPROC melondsds_glDeleteProgram;
++extern PFNGLDELETESAMPLERSPROC melondsds_glDeleteSamplers;
++extern PFNGLDELETESHADERPROC melondsds_glDeleteShader;
++extern PFNGLDELETESYNCPROC melondsds_glDeleteSync;
++extern PFNGLDELETETEXTURESPROC melondsds_glDeleteTextures;
++extern PFNGLDELETEVERTEXARRAYSPROC melondsds_glDeleteVertexArrays;
++extern PFNGLDEPTHFUNCPROC melondsds_glDepthFunc;
++extern PFNGLDEPTHMASKPROC melondsds_glDepthMask;
++extern PFNGLDEPTHRANGEFPROC melondsds_glDepthRangef;
++extern PFNGLDETACHSHADERPROC melondsds_glDetachShader;
++extern PFNGLDISABLEPROC melondsds_glDisable;
++extern PFNGLDRAWARRAYSPROC melondsds_glDrawArrays;
++extern PFNGLDRAWBUFFERSPROC melondsds_glDrawBuffers;
++extern PFNGLDRAWELEMENTSPROC melondsds_glDrawElements;
++extern PFNGLENABLEPROC melondsds_glEnable;
++extern PFNGLENABLEVERTEXATTRIBARRAYPROC melondsds_glEnableVertexAttribArray;
++extern PFNGLFENCESYNCPROC melondsds_glFenceSync;
++extern PFNGLFLUSHPROC melondsds_glFlush;
++extern PFNGLFRAMEBUFFERTEXTURE2DPROC melondsds_glFramebufferTexture2D;
++extern PFNGLFRAMEBUFFERTEXTURELAYERPROC melondsds_glFramebufferTextureLayer;
++extern PFNGLFRONTFACEPROC melondsds_glFrontFace;
++extern PFNGLGENBUFFERSPROC melondsds_glGenBuffers;
++extern PFNGLGENFRAMEBUFFERSPROC melondsds_glGenFramebuffers;
++extern PFNGLGENSAMPLERSPROC melondsds_glGenSamplers;
++extern PFNGLGENTEXTURESPROC melondsds_glGenTextures;
++extern PFNGLGENVERTEXARRAYSPROC melondsds_glGenVertexArrays;
++extern PFNGLGETERRORPROC melondsds_glGetError;
++extern PFNGLGETINTEGERVPROC melondsds_glGetIntegerv;
++extern PFNGLGETPROGRAMINFOLOGPROC melondsds_glGetProgramInfoLog;
++extern PFNGLGETPROGRAMIVPROC melondsds_glGetProgramiv;
++extern PFNGLGETSHADERINFOLOGPROC melondsds_glGetShaderInfoLog;
++extern PFNGLGETSHADERIVPROC melondsds_glGetShaderiv;
++extern PFNGLGETSTRINGPROC melondsds_glGetString;
++extern PFNGLGETSTRINGIPROC melondsds_glGetStringi;
++extern PFNGLGETUNIFORMBLOCKINDEXPROC melondsds_glGetUniformBlockIndex;
++extern PFNGLGETUNIFORMLOCATIONPROC melondsds_glGetUniformLocation;
++extern PFNGLISFRAMEBUFFERPROC melondsds_glIsFramebuffer;
++extern PFNGLLINEWIDTHPROC melondsds_glLineWidth;
++extern PFNGLLINKPROGRAMPROC melondsds_glLinkProgram;
++extern PFNGLMAPBUFFERRANGEPROC melondsds_glMapBufferRange;
++extern PFNGLPIXELSTOREIPROC melondsds_glPixelStorei;
++extern PFNGLPOLYGONOFFSETPROC melondsds_glPolygonOffset;
++extern PFNGLREADBUFFERPROC melondsds_glReadBuffer;
++extern PFNGLREADPIXELSPROC melondsds_glReadPixels;
++extern PFNGLSAMPLERPARAMETERIPROC melondsds_glSamplerParameteri;
++extern PFNGLSCISSORPROC melondsds_glScissor;
++extern PFNGLSHADERSOURCEPROC melondsds_glShaderSource;
++extern PFNGLSTENCILFUNCPROC melondsds_glStencilFunc;
++extern PFNGLSTENCILMASKPROC melondsds_glStencilMask;
++extern PFNGLSTENCILOPPROC melondsds_glStencilOp;
++extern PFNGLTEXIMAGE2DPROC melondsds_glTexImage2D;
++extern PFNGLTEXIMAGE3DPROC melondsds_glTexImage3D;
++extern PFNGLTEXPARAMETERIPROC melondsds_glTexParameteri;
++extern PFNGLTEXSTORAGE2DPROC melondsds_glTexStorage2D;
++extern PFNGLTEXSTORAGE3DPROC melondsds_glTexStorage3D;
++extern PFNGLTEXSUBIMAGE2DPROC melondsds_glTexSubImage2D;
++extern PFNGLTEXSUBIMAGE3DPROC melondsds_glTexSubImage3D;
++extern PFNGLUNIFORM1FPROC melondsds_glUniform1f;
++extern PFNGLUNIFORM1IPROC melondsds_glUniform1i;
++extern PFNGLUNIFORM1UIPROC melondsds_glUniform1ui;
++extern PFNGLUNIFORM2FPROC melondsds_glUniform2f;
++extern PFNGLUNIFORM4UIPROC melondsds_glUniform4ui;
++extern PFNGLUNIFORMBLOCKBINDINGPROC melondsds_glUniformBlockBinding;
++extern PFNGLUNMAPBUFFERPROC melondsds_glUnmapBuffer;
++extern PFNGLUSEPROGRAMPROC melondsds_glUseProgram;
++extern PFNGLVERTEXATTRIBIPOINTERPROC melondsds_glVertexAttribIPointer;
++extern PFNGLVERTEXATTRIBPOINTERPROC melondsds_glVertexAttribPointer;
++extern PFNGLVIEWPORTPROC melondsds_glViewport;
++
++// OpenGL ES 3.1 / 3.2 optional symbols (resolved if supported, checked at runtime)
++extern PFNGLBINDIMAGETEXTUREPROC melondsds_glBindImageTexture;
++extern PFNGLDISPATCHCOMPUTEPROC melondsds_glDispatchCompute;
++extern PFNGLDISPATCHCOMPUTEINDIRECTPROC melondsds_glDispatchComputeIndirect;
++extern PFNGLMEMORYBARRIERPROC melondsds_glMemoryBarrier;
++extern PFNGLCOLORMASKIPROC melondsds_glColorMaski;
++extern PFNGLTEXBUFFERPROC melondsds_glTexBuffer;
++extern PFNGLOBJECTLABELPROC melondsds_glObjectLabel;
++extern PFNGLOBJECTPTRLABELPROC melondsds_glObjectPtrLabel;
++
++extern const struct rglgen_sym_map melondsds_gles30_symbol_map[];
++extern const struct rglgen_sym_map melondsds_gles31_32_symbol_map[];
++
+ RETRO_END_DECLS
+ 
++#define glActiveTexture melondsds_glActiveTexture
++#define glAttachShader melondsds_glAttachShader
++#define glBindAttribLocation melondsds_glBindAttribLocation
++#define glBindBuffer melondsds_glBindBuffer
++#define glBindBufferBase melondsds_glBindBufferBase
++#define glBindFramebuffer melondsds_glBindFramebuffer
++#define glBindSampler melondsds_glBindSampler
++#define glBindTexture melondsds_glBindTexture
++#define glBindVertexArray melondsds_glBindVertexArray
++#define glBlendColor melondsds_glBlendColor
++#define glBlendEquationSeparate melondsds_glBlendEquationSeparate
++#define glBlendFunc melondsds_glBlendFunc
++#define glBlendFuncSeparate melondsds_glBlendFuncSeparate
++#define glBlitFramebuffer melondsds_glBlitFramebuffer
++#define glBufferData melondsds_glBufferData
++#define glBufferSubData melondsds_glBufferSubData
++#define glCheckFramebufferStatus melondsds_glCheckFramebufferStatus
++#define glClear melondsds_glClear
++#define glClearColor melondsds_glClearColor
++#define glClearDepthf melondsds_glClearDepthf
++#define glClientWaitSync melondsds_glClientWaitSync
++#define glColorMask melondsds_glColorMask
++#define glCompileShader melondsds_glCompileShader
++#define glCreateProgram melondsds_glCreateProgram
++#define glCreateShader melondsds_glCreateShader
++#define glCullFace melondsds_glCullFace
++#define glDeleteBuffers melondsds_glDeleteBuffers
++#define glDeleteFramebuffers melondsds_glDeleteFramebuffers
++#define glDeleteProgram melondsds_glDeleteProgram
++#define glDeleteSamplers melondsds_glDeleteSamplers
++#define glDeleteShader melondsds_glDeleteShader
++#define glDeleteSync melondsds_glDeleteSync
++#define glDeleteTextures melondsds_glDeleteTextures
++#define glDeleteVertexArrays melondsds_glDeleteVertexArrays
++#define glDepthFunc melondsds_glDepthFunc
++#define glDepthMask melondsds_glDepthMask
++#define glDepthRangef melondsds_glDepthRangef
++#define glDetachShader melondsds_glDetachShader
++#define glDisable melondsds_glDisable
++#define glDrawArrays melondsds_glDrawArrays
++#define glDrawBuffers melondsds_glDrawBuffers
++#define glDrawElements melondsds_glDrawElements
++#define glEnable melondsds_glEnable
++#define glEnableVertexAttribArray melondsds_glEnableVertexAttribArray
++#define glFenceSync melondsds_glFenceSync
++#define glFlush melondsds_glFlush
++#define glFramebufferTexture2D melondsds_glFramebufferTexture2D
++#define glFramebufferTextureLayer melondsds_glFramebufferTextureLayer
++#define glFrontFace melondsds_glFrontFace
++#define glGenBuffers melondsds_glGenBuffers
++#define glGenFramebuffers melondsds_glGenFramebuffers
++#define glGenSamplers melondsds_glGenSamplers
++#define glGenTextures melondsds_glGenTextures
++#define glGenVertexArrays melondsds_glGenVertexArrays
++#define glGetError melondsds_glGetError
++#define glGetIntegerv melondsds_glGetIntegerv
++#define glGetProgramInfoLog melondsds_glGetProgramInfoLog
++#define glGetProgramiv melondsds_glGetProgramiv
++#define glGetShaderInfoLog melondsds_glGetShaderInfoLog
++#define glGetShaderiv melondsds_glGetShaderiv
++#define glGetString melondsds_glGetString
++#define glGetStringi melondsds_glGetStringi
++#define glGetUniformBlockIndex melondsds_glGetUniformBlockIndex
++#define glGetUniformLocation melondsds_glGetUniformLocation
++#define glIsFramebuffer melondsds_glIsFramebuffer
++#define glLineWidth melondsds_glLineWidth
++#define glLinkProgram melondsds_glLinkProgram
++#define glMapBufferRange melondsds_glMapBufferRange
++#define glPixelStorei melondsds_glPixelStorei
++#define glPolygonOffset melondsds_glPolygonOffset
++#define glReadBuffer melondsds_glReadBuffer
++#define glReadPixels melondsds_glReadPixels
++#define glSamplerParameteri melondsds_glSamplerParameteri
++#define glScissor melondsds_glScissor
++#define glShaderSource melondsds_glShaderSource
++#define glStencilFunc melondsds_glStencilFunc
++#define glStencilMask melondsds_glStencilMask
++#define glStencilOp melondsds_glStencilOp
++#define glTexImage2D melondsds_glTexImage2D
++#define glTexImage3D melondsds_glTexImage3D
++#define glTexParameteri melondsds_glTexParameteri
++#define glTexStorage2D melondsds_glTexStorage2D
++#define glTexStorage3D melondsds_glTexStorage3D
++#define glTexSubImage2D melondsds_glTexSubImage2D
++#define glTexSubImage3D melondsds_glTexSubImage3D
++#define glUniform1f melondsds_glUniform1f
++#define glUniform1i melondsds_glUniform1i
++#define glUniform1ui melondsds_glUniform1ui
++#define glUniform2f melondsds_glUniform2f
++#define glUniform4ui melondsds_glUniform4ui
++#define glUniformBlockBinding melondsds_glUniformBlockBinding
++#define glUnmapBuffer melondsds_glUnmapBuffer
++#define glUseProgram melondsds_glUseProgram
++#define glVertexAttribIPointer melondsds_glVertexAttribIPointer
++#define glVertexAttribPointer melondsds_glVertexAttribPointer
++#define glViewport melondsds_glViewport
++
++#define glBindImageTexture melondsds_glBindImageTexture
++#define glDispatchCompute melondsds_glDispatchCompute
++#define glDispatchComputeIndirect melondsds_glDispatchComputeIndirect
++#define glMemoryBarrier melondsds_glMemoryBarrier
++#define glColorMaski melondsds_glColorMaski
++#define glTexBuffer melondsds_glTexBuffer
++#define glObjectLabel melondsds_glObjectLabel
++#define glObjectPtrLabel melondsds_glObjectPtrLabel
++
+ #endif
+ 
+ #endif //MELONDS_DS_PLATFORMOGLPRIVATE_H
+diff --git a/src/libretro/environment.cpp b/src/libretro/environment.cpp
+index 2608b2e0..38787a7b 100644
+--- a/src/libretro/environment.cpp
++++ b/src/libretro/environment.cpp
+@@ -624,6 +624,17 @@ bool retro::set_hw_render(retro_hw_render_callback& callback) noexcept {
+     return environment(RETRO_ENVIRONMENT_SET_HW_RENDER, &callback);
+ }
+ 
++std::optional<retro_hw_context_type> retro::get_preferred_hw_render() noexcept {
++    ZoneScopedN(TracyFunction);
++
++    unsigned preferred = RETRO_HW_CONTEXT_NONE;
++    if (!environment(RETRO_ENVIRONMENT_GET_PREFERRED_HW_RENDER, &preferred)) {
++        return std::nullopt;
++    }
++
++    return static_cast<retro_hw_context_type>(preferred);
++}
++
+ optional<string_view> retro::get_save_directory() noexcept {
+     return _saveDirLength ? std::make_optional<string_view>(_saveDir, _saveDirLength) : nullopt;
+ }
+diff --git a/src/libretro/environment.hpp b/src/libretro/environment.hpp
+index 7a2a7716..6b0e4667 100644
+--- a/src/libretro/environment.hpp
++++ b/src/libretro/environment.hpp
+@@ -104,6 +104,7 @@ namespace retro {
+     bool supports_power_status() noexcept;
+     std::optional<retro_device_power> get_device_power() noexcept;
+     bool set_hw_render(retro_hw_render_callback& callback) noexcept;
++    std::optional<retro_hw_context_type> get_preferred_hw_render() noexcept;
+ 
+     bool supports_bitmasks();
+     void input_poll();
+diff --git a/src/libretro/format.cpp b/src/libretro/format.cpp
+index 78ab3247..e096e714 100644
+--- a/src/libretro/format.cpp
++++ b/src/libretro/format.cpp
+@@ -61,21 +61,27 @@ auto fmt::formatter<MelonDsDs::FormattedGLEnum>::format(MelonDsDs::FormattedGLEn
+         case GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT:
+             name = "GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT";
+             break;
++#ifdef GL_FRAMEBUFFER_INCOMPLETE_DRAW_BUFFER
+         case GL_FRAMEBUFFER_INCOMPLETE_DRAW_BUFFER:
+             name = "GL_FRAMEBUFFER_INCOMPLETE_DRAW_BUFFER";
+             break;
++#endif
++#ifdef GL_FRAMEBUFFER_INCOMPLETE_READ_BUFFER
+         case GL_FRAMEBUFFER_INCOMPLETE_READ_BUFFER:
+             name = "GL_FRAMEBUFFER_INCOMPLETE_READ_BUFFER";
+             break;
++#endif
+         case GL_FRAMEBUFFER_UNSUPPORTED:
+             name = "GL_FRAMEBUFFER_UNSUPPORTED";
+             break;
+         case GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE:
+             name = "GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE";
+             break;
++#ifdef GL_FRAMEBUFFER_INCOMPLETE_LAYER_TARGETS
+         case GL_FRAMEBUFFER_INCOMPLETE_LAYER_TARGETS:
+             name = "GL_FRAMEBUFFER_INCOMPLETE_LAYER_TARGETS";
+             break;
++#endif
+     }
+     return formatter<string_view>::format(name, ctx);
+ }
+diff --git a/src/libretro/glsl/melondsds.frag b/src/libretro/glsl/melondsds.frag
+index cfd37d9b..8fcc781c 100644
+--- a/src/libretro/glsl/melondsds.frag
++++ b/src/libretro/glsl/melondsds.frag
+@@ -9,7 +9,7 @@ layout(std140) uniform uConfig
+ };
+ uniform sampler2DArray ScreenTex;
+ smooth in vec3 fTexcoord;
+-out vec4 oColor;
++OUT_LOCATION(0) out vec4 oColor;
+ void main()
+ {
+     vec4 pixel = texture(ScreenTex, fTexcoord);
+diff --git a/src/libretro/glsl/melondsds.vert b/src/libretro/glsl/melondsds.vert
+index b7a6e16b..54190155 100644
+--- a/src/libretro/glsl/melondsds.vert
++++ b/src/libretro/glsl/melondsds.vert
+@@ -14,7 +14,7 @@ void main()
+ {
+     vec4 fpos;
+     fpos.xy = ((vPosition * 2.0) / uScreenSize) - 1.0;
+-    fpos.y *= -1;
++    fpos.y *= -1.0;
+     fpos.z = 0.0;
+     fpos.w = 1.0;
+     gl_Position = fpos;
+diff --git a/src/libretro/glsym_private.cpp b/src/libretro/glsym_private.cpp
+index 13bc88cc..a6376d39 100644
+--- a/src/libretro/glsym_private.cpp
++++ b/src/libretro/glsym_private.cpp
+@@ -16,12 +16,228 @@
+ 
+ #include "glsym_private.h"
+ 
++#define MDS_SYM(x) { "gl" #x, (void*)&(melondsds_gl##x) }
++
+ #ifdef HAVE_OPENGLES
+ 
+-void glDrawBuffer(GLenum buf)
+-{
+-    glDrawBuffers(1, &buf);
+-}
++PFNGLACTIVETEXTUREPROC melondsds_glActiveTexture;
++PFNGLATTACHSHADERPROC melondsds_glAttachShader;
++PFNGLBINDATTRIBLOCATIONPROC melondsds_glBindAttribLocation;
++PFNGLBINDBUFFERPROC melondsds_glBindBuffer;
++PFNGLBINDBUFFERBASEPROC melondsds_glBindBufferBase;
++PFNGLBINDFRAMEBUFFERPROC melondsds_glBindFramebuffer;
++PFNGLBINDSAMPLERPROC melondsds_glBindSampler;
++PFNGLBINDTEXTUREPROC melondsds_glBindTexture;
++PFNGLBINDVERTEXARRAYPROC melondsds_glBindVertexArray;
++PFNGLBLENDCOLORPROC melondsds_glBlendColor;
++PFNGLBLENDEQUATIONSEPARATEPROC melondsds_glBlendEquationSeparate;
++PFNGLBLENDFUNCPROC melondsds_glBlendFunc;
++PFNGLBLENDFUNCSEPARATEPROC melondsds_glBlendFuncSeparate;
++PFNGLBLITFRAMEBUFFERPROC melondsds_glBlitFramebuffer;
++PFNGLBUFFERDATAPROC melondsds_glBufferData;
++PFNGLBUFFERSUBDATAPROC melondsds_glBufferSubData;
++PFNGLCHECKFRAMEBUFFERSTATUSPROC melondsds_glCheckFramebufferStatus;
++PFNGLCLEARPROC melondsds_glClear;
++PFNGLCLEARCOLORPROC melondsds_glClearColor;
++PFNGLCLEARDEPTHFPROC melondsds_glClearDepthf;
++PFNGLCLIENTWAITSYNCPROC melondsds_glClientWaitSync;
++PFNGLCOLORMASKPROC melondsds_glColorMask;
++PFNGLCOMPILESHADERPROC melondsds_glCompileShader;
++PFNGLCREATEPROGRAMPROC melondsds_glCreateProgram;
++PFNGLCREATESHADERPROC melondsds_glCreateShader;
++PFNGLCULLFACEPROC melondsds_glCullFace;
++PFNGLDELETEBUFFERSPROC melondsds_glDeleteBuffers;
++PFNGLDELETEFRAMEBUFFERSPROC melondsds_glDeleteFramebuffers;
++PFNGLDELETEPROGRAMPROC melondsds_glDeleteProgram;
++PFNGLDELETESAMPLERSPROC melondsds_glDeleteSamplers;
++PFNGLDELETESHADERPROC melondsds_glDeleteShader;
++PFNGLDELETESYNCPROC melondsds_glDeleteSync;
++PFNGLDELETETEXTURESPROC melondsds_glDeleteTextures;
++PFNGLDELETEVERTEXARRAYSPROC melondsds_glDeleteVertexArrays;
++PFNGLDEPTHFUNCPROC melondsds_glDepthFunc;
++PFNGLDEPTHMASKPROC melondsds_glDepthMask;
++PFNGLDEPTHRANGEFPROC melondsds_glDepthRangef;
++PFNGLDETACHSHADERPROC melondsds_glDetachShader;
++PFNGLDISABLEPROC melondsds_glDisable;
++PFNGLDRAWARRAYSPROC melondsds_glDrawArrays;
++PFNGLDRAWBUFFERSPROC melondsds_glDrawBuffers;
++PFNGLDRAWELEMENTSPROC melondsds_glDrawElements;
++PFNGLENABLEPROC melondsds_glEnable;
++PFNGLENABLEVERTEXATTRIBARRAYPROC melondsds_glEnableVertexAttribArray;
++PFNGLFENCESYNCPROC melondsds_glFenceSync;
++PFNGLFLUSHPROC melondsds_glFlush;
++PFNGLFRAMEBUFFERTEXTURE2DPROC melondsds_glFramebufferTexture2D;
++PFNGLFRAMEBUFFERTEXTURELAYERPROC melondsds_glFramebufferTextureLayer;
++PFNGLFRONTFACEPROC melondsds_glFrontFace;
++PFNGLGENBUFFERSPROC melondsds_glGenBuffers;
++PFNGLGENFRAMEBUFFERSPROC melondsds_glGenFramebuffers;
++PFNGLGENSAMPLERSPROC melondsds_glGenSamplers;
++PFNGLGENTEXTURESPROC melondsds_glGenTextures;
++PFNGLGENVERTEXARRAYSPROC melondsds_glGenVertexArrays;
++PFNGLGETERRORPROC melondsds_glGetError;
++PFNGLGETINTEGERVPROC melondsds_glGetIntegerv;
++PFNGLGETPROGRAMINFOLOGPROC melondsds_glGetProgramInfoLog;
++PFNGLGETPROGRAMIVPROC melondsds_glGetProgramiv;
++PFNGLGETSHADERINFOLOGPROC melondsds_glGetShaderInfoLog;
++PFNGLGETSHADERIVPROC melondsds_glGetShaderiv;
++PFNGLGETSTRINGPROC melondsds_glGetString;
++PFNGLGETSTRINGIPROC melondsds_glGetStringi;
++PFNGLGETUNIFORMBLOCKINDEXPROC melondsds_glGetUniformBlockIndex;
++PFNGLGETUNIFORMLOCATIONPROC melondsds_glGetUniformLocation;
++PFNGLISFRAMEBUFFERPROC melondsds_glIsFramebuffer;
++PFNGLLINEWIDTHPROC melondsds_glLineWidth;
++PFNGLLINKPROGRAMPROC melondsds_glLinkProgram;
++PFNGLMAPBUFFERRANGEPROC melondsds_glMapBufferRange;
++PFNGLPIXELSTOREIPROC melondsds_glPixelStorei;
++PFNGLPOLYGONOFFSETPROC melondsds_glPolygonOffset;
++PFNGLREADBUFFERPROC melondsds_glReadBuffer;
++PFNGLREADPIXELSPROC melondsds_glReadPixels;
++PFNGLSAMPLERPARAMETERIPROC melondsds_glSamplerParameteri;
++PFNGLSCISSORPROC melondsds_glScissor;
++PFNGLSHADERSOURCEPROC melondsds_glShaderSource;
++PFNGLSTENCILFUNCPROC melondsds_glStencilFunc;
++PFNGLSTENCILMASKPROC melondsds_glStencilMask;
++PFNGLSTENCILOPPROC melondsds_glStencilOp;
++PFNGLTEXIMAGE2DPROC melondsds_glTexImage2D;
++PFNGLTEXIMAGE3DPROC melondsds_glTexImage3D;
++PFNGLTEXPARAMETERIPROC melondsds_glTexParameteri;
++PFNGLTEXSTORAGE2DPROC melondsds_glTexStorage2D;
++PFNGLTEXSTORAGE3DPROC melondsds_glTexStorage3D;
++PFNGLTEXSUBIMAGE2DPROC melondsds_glTexSubImage2D;
++PFNGLTEXSUBIMAGE3DPROC melondsds_glTexSubImage3D;
++PFNGLUNIFORM1FPROC melondsds_glUniform1f;
++PFNGLUNIFORM1IPROC melondsds_glUniform1i;
++PFNGLUNIFORM1UIPROC melondsds_glUniform1ui;
++PFNGLUNIFORM2FPROC melondsds_glUniform2f;
++PFNGLUNIFORM4UIPROC melondsds_glUniform4ui;
++PFNGLUNIFORMBLOCKBINDINGPROC melondsds_glUniformBlockBinding;
++PFNGLUNMAPBUFFERPROC melondsds_glUnmapBuffer;
++PFNGLUSEPROGRAMPROC melondsds_glUseProgram;
++PFNGLVERTEXATTRIBIPOINTERPROC melondsds_glVertexAttribIPointer;
++PFNGLVERTEXATTRIBPOINTERPROC melondsds_glVertexAttribPointer;
++PFNGLVIEWPORTPROC melondsds_glViewport;
++
++PFNGLBINDIMAGETEXTUREPROC melondsds_glBindImageTexture;
++PFNGLDISPATCHCOMPUTEPROC melondsds_glDispatchCompute;
++PFNGLDISPATCHCOMPUTEINDIRECTPROC melondsds_glDispatchComputeIndirect;
++PFNGLMEMORYBARRIERPROC melondsds_glMemoryBarrier;
++PFNGLCOLORMASKIPROC melondsds_glColorMaski;
++PFNGLTEXBUFFERPROC melondsds_glTexBuffer;
++PFNGLOBJECTLABELPROC melondsds_glObjectLabel;
++PFNGLOBJECTPTRLABELPROC melondsds_glObjectPtrLabel;
++
++const struct rglgen_sym_map melondsds_gles30_symbol_map[] = {
++    MDS_SYM(ActiveTexture),
++    MDS_SYM(AttachShader),
++    MDS_SYM(BindAttribLocation),
++    MDS_SYM(BindBuffer),
++    MDS_SYM(BindBufferBase),
++    MDS_SYM(BindFramebuffer),
++    MDS_SYM(BindSampler),
++    MDS_SYM(BindTexture),
++    MDS_SYM(BindVertexArray),
++    MDS_SYM(BlendColor),
++    MDS_SYM(BlendEquationSeparate),
++    MDS_SYM(BlendFunc),
++    MDS_SYM(BlendFuncSeparate),
++    MDS_SYM(BlitFramebuffer),
++    MDS_SYM(BufferData),
++    MDS_SYM(BufferSubData),
++    MDS_SYM(CheckFramebufferStatus),
++    MDS_SYM(Clear),
++    MDS_SYM(ClearColor),
++    MDS_SYM(ClearDepthf),
++    MDS_SYM(ClientWaitSync),
++    MDS_SYM(ColorMask),
++    MDS_SYM(CompileShader),
++    MDS_SYM(CreateProgram),
++    MDS_SYM(CreateShader),
++    MDS_SYM(CullFace),
++    MDS_SYM(DeleteBuffers),
++    MDS_SYM(DeleteFramebuffers),
++    MDS_SYM(DeleteProgram),
++    MDS_SYM(DeleteSamplers),
++    MDS_SYM(DeleteShader),
++    MDS_SYM(DeleteSync),
++    MDS_SYM(DeleteTextures),
++    MDS_SYM(DeleteVertexArrays),
++    MDS_SYM(DepthFunc),
++    MDS_SYM(DepthMask),
++    MDS_SYM(DepthRangef),
++    MDS_SYM(DetachShader),
++    MDS_SYM(Disable),
++    MDS_SYM(DrawArrays),
++    MDS_SYM(DrawBuffers),
++    MDS_SYM(DrawElements),
++    MDS_SYM(Enable),
++    MDS_SYM(EnableVertexAttribArray),
++    MDS_SYM(FenceSync),
++    MDS_SYM(Flush),
++    MDS_SYM(FramebufferTexture2D),
++    MDS_SYM(FramebufferTextureLayer),
++    MDS_SYM(FrontFace),
++    MDS_SYM(GenBuffers),
++    MDS_SYM(GenFramebuffers),
++    MDS_SYM(GenSamplers),
++    MDS_SYM(GenTextures),
++    MDS_SYM(GenVertexArrays),
++    MDS_SYM(GetError),
++    MDS_SYM(GetIntegerv),
++    MDS_SYM(GetProgramInfoLog),
++    MDS_SYM(GetProgramiv),
++    MDS_SYM(GetShaderInfoLog),
++    MDS_SYM(GetShaderiv),
++    MDS_SYM(GetString),
++    MDS_SYM(GetStringi),
++    MDS_SYM(GetUniformBlockIndex),
++    MDS_SYM(GetUniformLocation),
++    MDS_SYM(IsFramebuffer),
++    MDS_SYM(LineWidth),
++    MDS_SYM(LinkProgram),
++    MDS_SYM(MapBufferRange),
++    MDS_SYM(PixelStorei),
++    MDS_SYM(PolygonOffset),
++    MDS_SYM(ReadBuffer),
++    MDS_SYM(ReadPixels),
++    MDS_SYM(SamplerParameteri),
++    MDS_SYM(Scissor),
++    MDS_SYM(ShaderSource),
++    MDS_SYM(StencilFunc),
++    MDS_SYM(StencilMask),
++    MDS_SYM(StencilOp),
++    MDS_SYM(TexImage2D),
++    MDS_SYM(TexImage3D),
++    MDS_SYM(TexParameteri),
++    MDS_SYM(TexStorage2D),
++    MDS_SYM(TexStorage3D),
++    MDS_SYM(TexSubImage2D),
++    MDS_SYM(TexSubImage3D),
++    MDS_SYM(Uniform1f),
++    MDS_SYM(Uniform1i),
++    MDS_SYM(Uniform1ui),
++    MDS_SYM(Uniform2f),
++    MDS_SYM(Uniform4ui),
++    MDS_SYM(UniformBlockBinding),
++    MDS_SYM(UnmapBuffer),
++    MDS_SYM(UseProgram),
++    MDS_SYM(VertexAttribIPointer),
++    MDS_SYM(VertexAttribPointer),
++    MDS_SYM(Viewport),
++    { nullptr, nullptr },
++};
++
++const struct rglgen_sym_map melondsds_gles31_32_symbol_map[] = {
++    MDS_SYM(BindImageTexture),
++    MDS_SYM(DispatchCompute),
++    MDS_SYM(DispatchComputeIndirect),
++    MDS_SYM(MemoryBarrier),
++    MDS_SYM(ColorMaski),
++    MDS_SYM(TexBuffer),
++    MDS_SYM(ObjectLabel),
++    MDS_SYM(ObjectPtrLabel),
++    { nullptr, nullptr },
++};
++
+ #endif
+ 
+ #if defined(HAVE_OPENGL) && !defined(HAVE_OPENGLES)
+@@ -64,23 +280,18 @@ MDSGLSYMGLTEXPARAMETERIPROC melondsds_glTexParameteri;
+ MDSGLSYMGLTEXSUBIMAGE2DPROC melondsds_glTexSubImage2D;
+ MDSGLSYMGLVIEWPORTPROC melondsds_glViewport;
+ 
+-#define MDS_SYM(x) { "gl" #x, (void*)&(melondsds_gl##x) }
+-
+ const struct rglgen_sym_map melondsds_base_gl_symbol_map[] = {
+     MDS_SYM(BindTexture),
+     MDS_SYM(BlendFunc),
+     MDS_SYM(Clear),
+     MDS_SYM(ClearColor),
+-    MDS_SYM(ClearDepth),
+     MDS_SYM(ColorMask),
+     MDS_SYM(CullFace),
+     MDS_SYM(DeleteTextures),
+     MDS_SYM(DepthFunc),
+     MDS_SYM(DepthMask),
+-    MDS_SYM(DepthRange),
+     MDS_SYM(Disable),
+     MDS_SYM(DrawArrays),
+-    MDS_SYM(DrawBuffer),
+     MDS_SYM(DrawElements),
+     MDS_SYM(Enable),
+     MDS_SYM(Flush),
+@@ -89,10 +300,8 @@ const struct rglgen_sym_map melondsds_base_gl_symbol_map[] = {
+     MDS_SYM(GetError),
+     MDS_SYM(GetIntegerv),
+     MDS_SYM(GetString),
+-    MDS_SYM(GetTexImage),
+     MDS_SYM(LineWidth),
+     MDS_SYM(PixelStorei),
+-    MDS_SYM(PolygonMode),
+     MDS_SYM(PolygonOffset),
+     MDS_SYM(ReadBuffer),
+     MDS_SYM(ReadPixels),
+@@ -106,4 +315,13 @@ const struct rglgen_sym_map melondsds_base_gl_symbol_map[] = {
+     MDS_SYM(Viewport),
+     { nullptr, nullptr },
+ };
++
++const struct rglgen_sym_map melondsds_desktop_gl_symbol_map[] = {
++    MDS_SYM(ClearDepth),
++    MDS_SYM(DepthRange),
++    MDS_SYM(DrawBuffer),
++    MDS_SYM(GetTexImage),
++    MDS_SYM(PolygonMode),
++    { nullptr, nullptr },
++};
+ #endif
+diff --git a/src/libretro/render/opengl.cpp b/src/libretro/render/opengl.cpp
+index d2aec346..ed1155d7 100644
+--- a/src/libretro/render/opengl.cpp
++++ b/src/libretro/render/opengl.cpp
+@@ -22,6 +22,8 @@
+ #include <chrono>
+ #include <cstdlib>
+ #include <cstring>
++#include <initializer_list>
++#include <type_traits>
+ #include <utility>
+ 
+ #include <GPU_OpenGL.h>
+@@ -53,6 +55,17 @@ constexpr unsigned VERTEXES_PER_SCREEN = 6;
+ constexpr std::pair<GLint, GLint> LEGACY_GL_VERSION {3, 2};
+ constexpr std::pair<GLint, GLint> COMPUTE_GL_VERSION {4, 3};
+ 
++// The OpenGL ES versions each of melonDS's OpenGL-based renderers needs, as (major, minor)
++constexpr std::pair<GLint, GLint> LEGACY_GLES_MIN_VERSION {3, 0};
++constexpr std::pair<GLint, GLint> LEGACY_GLES_PREFERRED_VERSION {3, 2};
++constexpr std::pair<GLint, GLint> COMPUTE_GLES_VERSION {3, 2};
++
++constexpr bool IsGlesContextType(retro_hw_context_type type) noexcept {
++    return type == RETRO_HW_CONTEXT_OPENGLES2
++        || type == RETRO_HW_CONTEXT_OPENGLES3
++        || type == RETRO_HW_CONTEXT_OPENGLES_VERSION;
++}
++
+ // How many shader storage buffer binding points melonDS's compute renderer uses
+ // (see the "layout (std430, binding = N)" declarations in its GPU3D_Compute_shaders.h)
+ constexpr GLuint COMPUTE_SSBO_BINDINGS = 8;
+@@ -175,35 +188,71 @@ MelonDsDs::OpenGLRenderState::OpenGLRenderState(RenderMode mode) : _mode(mode) {
+     retro::debug(TracyFunction);
+     retro_assert(UsesOpenGl(mode));
+ 
++    bool wantsDebugContext = std::getenv("MELONDSDS_OPENGL_DEBUG_CONTEXT") != nullptr;
++
++    auto tryRequest = [&](retro_hw_context_type type, unsigned major, unsigned minor) noexcept -> bool {
++        _hw_render = {};
++        _hw_render.context_type = type;
++        _hw_render.version_major = major;
++        _hw_render.version_minor = minor;
++        _hw_render.context_reset = HardwareContextReset;
++        _hw_render.context_destroy = HardwareContextDestroyed;
++        _hw_render.depth = true;
++        _hw_render.stencil = false;
++        _hw_render.bottom_left_origin = true;
++        _hw_render.cache_context = false;
++        _hw_render.debug_context = wantsDebugContext;
++        return retro::set_hw_render(_hw_render);
++    };
++
++#ifdef HAVE_OPENGLES
++    // Request OpenGL ES 3.2 first (needed for Compute and gives core glColorMaski /
++    // GL_CLAMP_TO_BORDER for Classic). Fall back to RETRO_HW_CONTEXT_OPENGLES3 if the
++    // frontend doesn't accept OPENGLES_VERSION (many EGL frontends still hand back ES 3.2,
++    // and CheckContextVersion verifies the actual context version and capabilities).
++    bool initialized =
++        tryRequest(RETRO_HW_CONTEXT_OPENGLES_VERSION, COMPUTE_GLES_VERSION.first, COMPUTE_GLES_VERSION.second)
++        || tryRequest(RETRO_HW_CONTEXT_OPENGLES3, 0, 0);
++
++    if (!initialized) {
++        throw opengl_not_initialized_exception();
++    }
++    _isGles = true;
++#else
+     // melonDS's OpenGL renderer needs at least OpenGL 3.2
+     // (it doesn't use the legacy fixed-function pipeline).
+     // Its compute renderer's shaders are "#version 430 core", so that one needs 4.3.
+-    // The frontend gets exactly one version request per context,
+-    // which is why each render mode gets its own OpenGLRenderState.
+-    _hw_render.context_type = RETRO_HW_CONTEXT_OPENGL_CORE;
+-    _hw_render.version_major = LEGACY_GL_VERSION.first;
+-    _hw_render.version_minor = LEGACY_GL_VERSION.second;
++    // On frontends that prefer or only provide OpenGL ES (e.g. EGL/Wayland/KMS),
++    // we can also run on OpenGL ES 3.2 (or 3.0 with extensions for Classic).
++    unsigned desktopMajor = LEGACY_GL_VERSION.first;
++    unsigned desktopMinor = LEGACY_GL_VERSION.second;
+ #ifdef HAVE_COMPUTE_RENDERER
+     if (UsesComputeRenderer()) {
+-        _hw_render.version_major = COMPUTE_GL_VERSION.first;
+-        _hw_render.version_minor = COMPUTE_GL_VERSION.second;
++        desktopMajor = COMPUTE_GL_VERSION.first;
++        desktopMinor = COMPUTE_GL_VERSION.second;
+     }
+ #endif
+-    _hw_render.context_reset = HardwareContextReset;
+-    _hw_render.context_destroy = HardwareContextDestroyed;
+-    _hw_render.depth = true;
+-    _hw_render.stencil = false;
+-    _hw_render.bottom_left_origin = true;
+-    _hw_render.cache_context = false;
+ 
+-    bool wantsDebugContext = std::getenv("MELONDSDS_OPENGL_DEBUG_CONTEXT") != nullptr;
+-    _hw_render.debug_context = wantsDebugContext;
++    auto preferred = retro::get_preferred_hw_render();
++    bool preferGles = preferred && IsGlesContextType(*preferred);
++    bool initialized = false;
++    if (preferGles) {
++        initialized =
++            tryRequest(RETRO_HW_CONTEXT_OPENGLES_VERSION, COMPUTE_GLES_VERSION.first, COMPUTE_GLES_VERSION.second)
++            || tryRequest(RETRO_HW_CONTEXT_OPENGLES3, 0, 0)
++            || tryRequest(RETRO_HW_CONTEXT_OPENGL_CORE, desktopMajor, desktopMinor);
++    } else {
++        initialized =
++            tryRequest(RETRO_HW_CONTEXT_OPENGL_CORE, desktopMajor, desktopMinor)
++            || tryRequest(RETRO_HW_CONTEXT_OPENGLES_VERSION, COMPUTE_GLES_VERSION.first, COMPUTE_GLES_VERSION.second)
++            || tryRequest(RETRO_HW_CONTEXT_OPENGLES3, 0, 0);
++    }
+ 
+-    // If this succeeds, the frontend fills in _hw_render's function pointers
+-    // (but it won't call them until the context is reset)
+-    if (!retro::set_hw_render(_hw_render)) {
++    if (!initialized) {
+         throw opengl_not_initialized_exception();
+     }
++    _isGles = IsGlesContextType(_hw_render.context_type);
++#endif
+ 
+     retro_assert(_hw_render.debug_context == wantsDebugContext);
+ 
+@@ -247,38 +296,95 @@ void MelonDsDs::OpenGLRenderState::ContextReset(melonDS::NDS& nds, const CoreCon
+         throw opengl_not_initialized_exception();
+     }
+ 
+-    // The core doesn't link against OpenGL,
+-    // so the OpenGL 1.0/1.1 functions that glsym doesn't cover
+-    // must be resolved before we make our first OpenGL call
+-    // (see PlatformOGLPrivate.h)
++    auto resolveRequired = [&](const rglgen_sym_map* map, const char* groupName) {
++        rglgen_resolve_symbols_custom(
++            reinterpret_cast<rglgen_proc_address_t>(_hw_render.get_proc_address),
++            map
++        );
++
++        unsigned missingSymbols = 0;
++        for (const rglgen_sym_map* entry = map; entry->sym; ++entry) {
++            void* address = nullptr;
++            memcpy(&address, entry->ptr, sizeof(address));
++            if (!address) {
++                retro::error("Frontend couldn't resolve {}", entry->sym);
++                ++missingSymbols;
++            }
++        }
++
++        if (missingSymbols) {
++            retro::error(
++                "Frontend couldn't resolve {} {} functions, can't use the OpenGL renderer",
++                missingSymbols, groupName
++            );
++            throw opengl_not_initialized_exception();
++        }
++    };
++
++    auto resolveFallback = [&](auto& fnPtr, std::initializer_list<const char*> names) {
++        if (fnPtr) {
++            return;
++        }
++        for (const char* name : names) {
++            if (auto proc = _hw_render.get_proc_address(name)) {
++                fnPtr = reinterpret_cast<std::remove_reference_t<decltype(fnPtr)>>(proc);
++                return;
++            }
++        }
++    };
++
++#ifdef HAVE_OPENGLES
++    // Resolve every OpenGL ES 3.0 core function dynamically via get_proc_address
++    resolveRequired(melondsds_gles30_symbol_map, "OpenGL ES 3.0");
++    // Resolve optional OpenGL ES 3.1 / 3.2 functions (checked at runtime in CheckContextVersion)
+     rglgen_resolve_symbols_custom(
+         reinterpret_cast<rglgen_proc_address_t>(_hw_render.get_proc_address),
+-        melondsds_base_gl_symbol_map
++        melondsds_gles31_32_symbol_map
+     );
++    // Resolve any remaining extension symbols that libretro-common knows about
++    rglgen_resolve_symbols(_hw_render.get_proc_address);
+ 
+-    unsigned missingSymbols = 0;
+-    for (const rglgen_sym_map* entry = melondsds_base_gl_symbol_map; entry->sym; ++entry) {
+-        void* address = nullptr;
+-        memcpy(&address, entry->ptr, sizeof(address));
+-        if (!address) {
+-            retro::error("Frontend couldn't resolve {}", entry->sym);
+-            ++missingSymbols;
+-        }
+-    }
+-
+-    if (missingSymbols) {
+-        retro::error("Frontend couldn't resolve {} OpenGL functions, can't use the OpenGL renderer", missingSymbols);
+-        throw opengl_not_initialized_exception();
++    resolveFallback(melondsds_glColorMaski, {"glColorMaskiEXT", "glColorMaskiOES"});
++    resolveFallback(melondsds_glTexBuffer, {"glTexBufferEXT", "glTexBufferOES"});
++    resolveFallback(melondsds_glObjectLabel, {"glObjectLabelKHR"});
++    resolveFallback(melondsds_glObjectPtrLabel, {"glObjectPtrLabelKHR"});
++#else
++    // The core doesn't link against OpenGL,
++    // so the OpenGL 1.0/1.1 functions that glsym doesn't cover
++    // must be resolved before we make our first OpenGL call
++    // (see PlatformOGLPrivate.h)
++    resolveRequired(melondsds_base_gl_symbol_map, "OpenGL");
++    if (!_isGles) {
++        resolveRequired(melondsds_desktop_gl_symbol_map, "Desktop OpenGL");
+     }
+ 
+     // Now resolve everything else that glsym knows about
+     rglgen_resolve_symbols(_hw_render.get_proc_address);
++#endif
++
+     TracyGpuContext; // Must be called AFTER the function pointers are bound!
+ 
+     const char *vendor   = (const char*)glGetString(GL_VENDOR);
+     const char *rendererName = (const char*)glGetString(GL_RENDERER);
+     const char *version  = (const char*)glGetString(GL_VERSION);
+ 
++    if (version && strncmp(version, "OpenGL ES", 9) == 0) {
++        _isGles = true;
++    }
++
++#ifndef HAVE_OPENGLES
++    if (_isGles) {
++        resolveFallback(glColorMaski, {"glColorMaskiEXT", "glColorMaskiOES"});
++        resolveFallback(glTexBuffer, {"glTexBufferEXT", "glTexBufferOES"});
++        resolveFallback(glObjectLabel, {"glObjectLabelKHR"});
++        resolveFallback(glObjectPtrLabel, {"glObjectPtrLabelKHR"});
++        if (!glClearDepthf || !glDepthRangef) {
++            retro::error("OpenGL ES context is missing glClearDepthf or glDepthRangef");
++            throw opengl_not_initialized_exception();
++        }
++    }
++#endif
++
+     retro::info("OpenGL version: {}", version ? version : "<null>");
+     retro::info("OpenGL vendor: {}", vendor ? vendor : "<null>");
+     retro::info("OpenGL renderer: {}", rendererName ? rendererName : "<null>");
+@@ -294,7 +400,7 @@ void MelonDsDs::OpenGLRenderState::ContextReset(melonDS::NDS& nds, const CoreCon
+ 
+     try {
+         GLuint fbo = CurrentFramebuffer();
+-        retro_assert(glIsFramebuffer(fbo) == GL_TRUE);
++        retro_assert(fbo == 0 || glIsFramebuffer(fbo) == GL_TRUE);
+         GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+         retro::debug("Current OpenGL framebuffer: id={}, status={}", fbo, static_cast<FormattedGLEnum>(status));
+ 
+@@ -352,11 +458,76 @@ void MelonDsDs::OpenGLRenderState::CheckContextVersion() {
+ 
+     // The frontend may have given us a newer context than we asked for, which is worth knowing:
+     // it decides whether we can switch to the other OpenGL renderer without a new context.
++    while (glGetError() != GL_NO_ERROR) {}
+     _contextVersion = {0, 0};
+     glGetIntegerv(GL_MAJOR_VERSION, &_contextVersion.first);
+     glGetIntegerv(GL_MINOR_VERSION, &_contextVersion.second);
++    while (glGetError() != GL_NO_ERROR) {}
++
++    if (_isGles) {
++        bool hasBorderClamp = (_contextVersion >= LEGACY_GLES_PREFERRED_VERSION)
++            || gl_query_extension("EXT_texture_border_clamp")
++            || gl_query_extension("OES_texture_border_clamp");
++        bool hasColorMaski = (glColorMaski != nullptr)
++            && ((_contextVersion >= LEGACY_GLES_PREFERRED_VERSION)
++                || gl_query_extension("EXT_draw_buffers_indexed")
++                || gl_query_extension("OES_draw_buffers_indexed"));
++
++        _hasGlesClassicExtensions = (_contextVersion >= LEGACY_GLES_MIN_VERSION) && hasColorMaski && hasBorderClamp;
++        _hasGlesComputeSymbols = (_contextVersion >= COMPUTE_GLES_VERSION)
++            && hasColorMaski
++            && glDispatchCompute != nullptr
++            && glDispatchComputeIndirect != nullptr
++            && glMemoryBarrier != nullptr
++            && glBindImageTexture != nullptr
++            && glTexBuffer != nullptr;
++
++        if (UsesComputeRenderer()) {
++            if (!_hasGlesComputeSymbols) {
++                retro::error(
++                    "The compute renderer needs OpenGL ES {}.{} with compute/texture-buffer support, but the frontend provided OpenGL ES {}.{}",
++                    COMPUTE_GLES_VERSION.first, COMPUTE_GLES_VERSION.second, _contextVersion.first, _contextVersion.second
++                );
++                throw opengl_not_initialized_exception(
++                    fmt::format(
++                        "OpenGL ES {}.{} context cannot run the compute renderer",
++                        _contextVersion.first, _contextVersion.second
++                    ),
++                    "This frontend's OpenGL ES version is too old for the compute renderer; using software rendering instead."
++                );
++            }
+ 
+-    // Only the compute renderer needs checking:
++            retro::debug(
++                "OpenGL ES {}.{} context is new enough for the compute renderer",
++                _contextVersion.first, _contextVersion.second
++            );
++            return;
++        }
++
++        if (!_hasGlesClassicExtensions) {
++            retro::error(
++                "The OpenGL renderer needs OpenGL ES {}.{} (or {}.{} with draw_buffers_indexed and texture_border_clamp), but the frontend provided OpenGL ES {}.{}",
++                LEGACY_GLES_PREFERRED_VERSION.first, LEGACY_GLES_PREFERRED_VERSION.second,
++                LEGACY_GLES_MIN_VERSION.first, LEGACY_GLES_MIN_VERSION.second,
++                _contextVersion.first, _contextVersion.second
++            );
++            throw opengl_not_initialized_exception(
++                fmt::format(
++                    "OpenGL ES {}.{} context lacks required extensions for the OpenGL renderer",
++                    _contextVersion.first, _contextVersion.second
++                ),
++                "This frontend's OpenGL ES version is too old for the OpenGL renderer; using software rendering instead."
++            );
++        }
++
++        retro::debug(
++            "OpenGL ES {}.{} context is ready for the OpenGL renderer",
++            _contextVersion.first, _contextVersion.second
++        );
++        return;
++    }
++
++    // Only the compute renderer needs checking on desktop core profile:
+     // the frontend can't give us a core-profile context older than 3.2 (there's no such thing),
+     // but it can give us one older than 4.3.
+     // melonDS's compute renderer neither checks the version nor reports shader compile failures,
+@@ -391,6 +562,15 @@ bool MelonDsDs::OpenGLRenderState::CanHost(RenderMode mode) const noexcept {
+         return false;
+     }
+ 
++    if (_isGles) {
++#ifdef HAVE_COMPUTE_RENDERER
++        if (mode == RenderMode::Compute) {
++            return _hasGlesComputeSymbols;
++        }
++#endif
++        return _hasGlesClassicExtensions;
++    }
++
+ #ifdef HAVE_COMPUTE_RENDERER
+     if (mode == RenderMode::Compute) {
+         return _contextVersion >= COMPUTE_GL_VERSION;
+@@ -398,7 +578,7 @@ bool MelonDsDs::OpenGLRenderState::CanHost(RenderMode mode) const noexcept {
+ #endif
+ 
+     // Any core context we could've been given is at least 3.2, which the legacy renderer needs
+-    return true;
++    return _contextVersion >= LEGACY_GL_VERSION;
+ }
+ 
+ void MelonDsDs::OpenGLRenderState::SetMode(RenderMode mode) noexcept {
+@@ -444,7 +624,7 @@ void MelonDsDs::OpenGLRenderState::SetUpCoreOpenGlState(const CoreConfig& config
+     if (!shaderCompiled)
+         throw shader_compilation_failed_exception("Failed to compile and link melonDS DS screen shader program.");
+ 
+-    if (_openGlDebugAvailable) {
++    if (_openGlDebugAvailable && glObjectLabel) {
+         // TODO: Fall back to glLabelObjectEXT if glObjectLabel isn't available
+         glObjectLabel(GL_PROGRAM, _screenProgram, -1, SHADER_PROGRAM_NAME);
+     }
+@@ -460,7 +640,7 @@ void MelonDsDs::OpenGLRenderState::SetUpCoreOpenGlState(const CoreConfig& config
+ 
+     glGenBuffers(1, &ubo);
+     glBindBuffer(GL_UNIFORM_BUFFER, ubo);
+-    if (_openGlDebugAvailable) {
++    if (_openGlDebugAvailable && glObjectLabel) {
+         glObjectLabel(GL_BUFFER, ubo, -1, "melonDS DS Shader Config UBO");
+     }
+     glBufferData(GL_UNIFORM_BUFFER, sizeof(GL_ShaderConfig), &GL_ShaderConfig, GL_STATIC_DRAW);
+@@ -468,14 +648,14 @@ void MelonDsDs::OpenGLRenderState::SetUpCoreOpenGlState(const CoreConfig& config
+ 
+     glGenBuffers(1, &vbo);
+     glBindBuffer(GL_ARRAY_BUFFER, vbo);
+-    if (_openGlDebugAvailable) {
++    if (_openGlDebugAvailable && glObjectLabel) {
+         glObjectLabel(GL_BUFFER, vbo, -1, "melonDS DS Screen Vertex Buffer");
+     }
+     glBufferData(GL_ARRAY_BUFFER, sizeof(screen_vertices), nullptr, GL_STATIC_DRAW);
+ 
+     glGenVertexArrays(1, &vao);
+     glBindVertexArray(vao);
+-    if (_openGlDebugAvailable) {
++    if (_openGlDebugAvailable && glObjectLabel) {
+         glObjectLabel(GL_VERTEX_ARRAY, vao, -1, "melonDS DS Screen VAO");
+     }
+     glEnableVertexAttribArray(0); // position
+@@ -599,6 +779,9 @@ void MelonDsDs::OpenGLRenderState::ContextDestroyed() {
+ //    TracyGpuZone(TracyFunction);
+     retro::debug(TracyFunction);
+     _openGlDebugAvailable = false;
++    _hasGlesClassicExtensions = false;
++    _hasGlesComputeSymbols = false;
++    _isGles = IsGlesContextType(_hw_render.context_type);
+     _needsRefresh = false;
+     _contextInitialized = false;
+     // melonDS's renderer went away with the context, and so did what we knew about it
+@@ -748,6 +931,10 @@ void MelonDsDs::OpenGLRenderState::UnbindState() noexcept {
+     glBindVertexArray(0);
+     glBindBuffer(GL_ARRAY_BUFFER, 0);
+     glBindBufferBase(GL_UNIFORM_BUFFER, SHADER_CONFIG_UBO_BINDING, 0); // Also unbinds GL_UNIFORM_BUFFER itself
++    // melonDS's 2D and compositor shaders bind UBOs 1..7 (index 0 stays intact for 3D)
++    for (GLuint i = 1; i <= 7; ++i) {
++        glBindBufferBase(GL_UNIFORM_BUFFER, i, 0);
++    }
+ 
+     // melonDS's renderer leaves its readback PBO bound,
+     // which makes the frontend's own glReadPixels (e.g. for screenshots) fail
+@@ -757,7 +944,7 @@ void MelonDsDs::OpenGLRenderState::UnbindState() noexcept {
+     if (CanHost(RenderMode::Compute)) {
+         // The compute renderer's dispatches leave its storage buffers, indirect buffer,
+         // texture buffer and output image bound.
+-        // A 3.2 context has none of these targets (and may not even resolve the functions),
++        // An older context has none of these targets (and may not even resolve the functions),
+         // hence the check on the context rather than on the mode:
+         // switching to the legacy renderer doesn't unbind what the compute renderer left behind.
+         for (GLuint i = 0; i < COMPUTE_SSBO_BINDINGS; ++i) {
+@@ -766,6 +953,9 @@ void MelonDsDs::OpenGLRenderState::UnbindState() noexcept {
+         glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, 0);
+         glBindBuffer(GL_TEXTURE_BUFFER, 0);
+         glBindImageTexture(0, 0, 0, GL_FALSE, 0, GL_READ_ONLY, GL_RGBA8);
++        for (GLuint i = 0; i < 3; ++i) {
++            glBindSampler(i, 0);
++        }
+     }
+ #endif
+ 
+@@ -780,22 +970,24 @@ void MelonDsDs::OpenGLRenderState::UnbindState() noexcept {
+     glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE); // Covers the per-buffer masks melonDS sets with glColorMaski
+     glDepthFunc(GL_LESS);
+     glDepthMask(GL_TRUE);
+-    glDepthRange(0, 1);
+-    glClearDepth(1);
++    melonDS::OpenGL::DepthRange(0.0f, 1.0f);
++    melonDS::OpenGL::ClearDepth(1.0f);
+     glClearColor(0, 0, 0, 0);
+     glStencilFunc(GL_ALWAYS, 0, ~0u);
+     glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+     glStencilMask(~0u);
+     glLineWidth(1);
+ 
+-    // melonDS's legacy renderer and compositor only use texture units 0 and 1,
+-    // and its compute renderer also binds its texture cache to unit 2
+-    // (the texture cache binds 2D array textures to whichever unit is active)
+-    for (GLenum unit : {GL_TEXTURE2, GL_TEXTURE1, GL_TEXTURE0}) {
+-        glActiveTexture(unit);
++    // melonDS's 2D renderer uses texture units 0..7, its 3D legacy/compositor renderers
++    // use 0..2, and its compute renderer binds texture buffers on units 0..2.
++    bool hasTextureBuffer = !_isGles || _contextVersion >= COMPUTE_GLES_VERSION;
++    for (GLint unit = 7; unit >= 0; --unit) {
++        glActiveTexture(GL_TEXTURE0 + unit);
+         glBindTexture(GL_TEXTURE_2D, 0);
+         glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+-        glBindTexture(GL_TEXTURE_BUFFER, 0);
++        if (hasTextureBuffer && unit <= 2) {
++            glBindTexture(GL_TEXTURE_BUFFER, 0);
++        }
+     }
+     // (Loop order leaves GL_TEXTURE0 active, which is the default)
+ 
+@@ -807,9 +999,6 @@ void MelonDsDs::OpenGLRenderState::InitFrameState(melonDS::NDS& nds, const CoreC
+     TracyGpuZone(TracyFunction);
+     retro_assert(dynamic_cast<melonDS::GLRenderer*>(&nds.GetRenderer()) != nullptr);
+ 
+-    glClearColor(0, 0, 0, 0);
+-    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+-
+     if (
+         _appliedScaleFactor != config.ScaleFactor()
+         || _appliedBetterPolygons != config.BetterPolygonSplitting()
+@@ -822,8 +1011,14 @@ void MelonDsDs::OpenGLRenderState::InitFrameState(melonDS::NDS& nds, const CoreC
+         _appliedScaleFactor = config.ScaleFactor();
+         _appliedBetterPolygons = config.BetterPolygonSplitting();
+         _appliedHiresCoordinates = config.HiresCoordinates();
++        // melonDS's SetRenderSettings/SetScaleFactor binds internal FBOs/textures
++        // and resets GL_FRAMEBUFFER to 0; restore the frontend's FBO and our state.
++        BindState();
+     }
+ 
++    glClearColor(0, 0, 0, 0);
++    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++
+     GL_ShaderConfig.uScreenSize = screenLayout.BufferSize();
+     GL_ShaderConfig.u3DScale = screenLayout.Scale();
+     GL_ShaderConfig.cursorPos = vec4(-1);
+diff --git a/src/libretro/render/opengl.hpp b/src/libretro/render/opengl.hpp
+index 65ff943a..096272e6 100644
+--- a/src/libretro/render/opengl.hpp
++++ b/src/libretro/render/opengl.hpp
+@@ -132,6 +132,9 @@ namespace MelonDsDs {
+         // The context's actual version, which is at least the one we asked for.
+         // Only meaningful once the context has been reset.
+         std::pair<GLint, GLint> _contextVersion {0, 0};
++        bool _isGles = false;
++        bool _hasGlesClassicExtensions = false;
++        bool _hasGlesComputeSymbols = false;
+         bool _openGlDebugAvailable = false;
+         bool _needsRefresh = true;
+         bool _contextInitialized = false;
+diff --git a/test/CMakeLists.txt b/test/CMakeLists.txt
+index 8159f992..635a43bb 100644
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -259,7 +259,8 @@ pytest_discover_tests(melonDSDS
+     ENVIRONMENT
+         "MELONDSDS_CORE=$<TARGET_FILE:melondsds_libretro>"
+         "MELONDSDS_SKIP_ERROR_SCREEN=1"
+-        "MELONDSDS_HAVE_OPENGL=$<BOOL:${HAVE_OPENGL}>"
++        "MELONDSDS_HAVE_OPENGL=$<BOOL:$<OR:$<BOOL:${HAVE_OPENGL}>,$<BOOL:${HAVE_OPENGLES}>>>"
++        "MELONDSDS_HAVE_OPENGLES=$<BOOL:${HAVE_OPENGLES}>"
+         "MELONDSDS_HAVE_COMPUTE_RENDERER=$<BOOL:${HAVE_COMPUTE_RENDERER}>"
+         "NDS_ROM=${NDS_ROM}"
+         "DSIWARE_ROM=${DSIWARE_ROM}"
