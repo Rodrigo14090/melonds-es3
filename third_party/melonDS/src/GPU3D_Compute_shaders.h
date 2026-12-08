@@ -105,16 +105,29 @@ int CalcYFactorX(XSpanSetup span, int x)
     if (span.X0 != span.X1)
     {
         uint numLo = uint(x) * uint(span.W0);
-        uint numHi = 0U;
-        numHi |= numLo >> (32-YFactorShift);
-        numLo <<= YFactorShift;
-
-        uint den = uint(x) * uint(span.W0) + uint(span.X1 - span.X0 - x) * uint(span.W1);
+        uint den = numLo + uint(span.X1 - span.X0 - x) * uint(span.W1);
 
         if (den == 0U)
             return 0;
+
+        // Exact floor((numLo << 8) / den), strictly in [0, 256] since numLo <= den
+        uint nHi = numLo >> 24U;
+        uint nLo = numLo << 8U;
+        uint q = uint(floor((float(numLo) * 256.0) / float(den)));
+        uint pHi, pLo;
+        umulExtended(q, den, pHi, pLo);
+        if (pHi > nHi || (pHi == nHi && pLo > nLo))
+        {
+            q--;
+        }
         else
-            return int(Div64_32_32(numHi, numLo, den));
+        {
+            uint p2Lo = pLo + den;
+            uint p2Hi = pHi + ((p2Lo < pLo) ? 1U : 0U);
+            if (p2Hi < nHi || (p2Hi == nHi && p2Lo <= nLo))
+                q++;
+        }
+        return int(q);
     }
     else
     {
@@ -386,7 +399,7 @@ const int YFactorShift = 9;
 const int YFactorShift = 8;
 #endif
 
-#if defined(InterpSpans) || defined(Rasterise)
+#if defined(InterpSpans)
 uint Umulh(uint a, uint b)
 {
     uint lo, hi;
@@ -480,7 +493,9 @@ uint Div64_32_32(uint numHi, uint numLo, uint den)
 
     return bitfieldInsert(qhat, q1, 16, 16);
 }
+#endif
 
+#if defined(InterpSpans) || defined(Rasterise)
 int InterpolateAttrPersp(int y0, int y1, int ifactor)
 {
     if (y0 == y1)
@@ -1110,36 +1125,40 @@ void main()
                 || (insidePolygonInside && (xspan.Flags & XSpanSetup_FillInside) != 0U)))
         {
             uint attr = 0U;
-            if (position.y == polygon.YTop)
-                attr |= 0x4U;
-            else if (position.y == polygon.YBot - 1)
-                attr |= 0x8U;
-
-            if (insideLeftEdge)
+            bool needEdgeAttr = (DispCnt & 0x30U) != 0U;
+            if (needEdgeAttr)
             {
-                attr |= 0x1U;
+                if (position.y == polygon.YTop)
+                    attr |= 0x4U;
+                else if (position.y == polygon.YBot - 1)
+                    attr |= 0x8U;
 
-                int cov = xspan.EdgeCovL;
-                if (cov < 0)
+                if (insideLeftEdge)
                 {
-                    int xcov = xspan.CovLInitial + (xspan.EdgeCovL & 0x3FF) * (position.x - xspan.X0);
-                    cov = min(xcov >> 5, 31);
+                    attr |= 0x1U;
+
+                    int cov = xspan.EdgeCovL;
+                    if (cov < 0)
+                    {
+                        int xcov = xspan.CovLInitial + (xspan.EdgeCovL & 0x3FF) * (position.x - xspan.X0);
+                        cov = min(xcov >> 5, 31);
+                    }
+
+                    attr |= uint(cov) << 8;
                 }
-
-                attr |= uint(cov) << 8;
-            }
-            else if (insideRightEdge)
-            {
-                attr |= 0x2U;
-
-                int cov = xspan.EdgeCovR;
-                if (cov < 0)
+                else if (insideRightEdge)
                 {
-                    int xcov = xspan.CovRInitial + (xspan.EdgeCovR & 0x3FF) * (position.x - xspan.InsideEnd);
-                    cov = max(0x1F - (xcov >> 5), 0);
-                }
+                    attr |= 0x2U;
 
-                attr |= uint(cov) << 8;
+                    int cov = xspan.EdgeCovR;
+                    if (cov < 0)
+                    {
+                        int xcov = xspan.CovRInitial + (xspan.EdgeCovR & 0x3FF) * (position.x - xspan.InsideEnd);
+                        cov = max(0x1F - (xcov >> 5), 0);
+                    }
+
+                    attr |= uint(cov) << 8;
+                }
             }
 
             uint z;
@@ -1156,17 +1175,36 @@ void main()
             }
             else
             {
-                int ifactor = CalcYFactorX(xspan, position.x);
                 int idiff = xspan.X1 - xspan.X0;
                 int i = position.x - xspan.X0;
+                bool isLinear = (xspan.Flags & XSpanSetup_Linear) != 0U;
 
 #ifdef ZBuffer
                 z = InterpolateZZBuffer(xspan.Z0, xspan.Z1, i, xspan.XRecip, idiff);
+                if (!isLinear)
+                {
+                    int ifactor = CalcYFactorX(xspan, position.x);
+                    u = InterpolateAttrPersp(xspan.TexcoordU0, xspan.TexcoordU1, ifactor);
+                    v = InterpolateAttrPersp(xspan.TexcoordV0, xspan.TexcoordV1, ifactor);
+
+                    vr = InterpolateAttrPersp(xspan.ColorR0, xspan.ColorR1, ifactor);
+                    vg = InterpolateAttrPersp(xspan.ColorG0, xspan.ColorG1, ifactor);
+                    vb = InterpolateAttrPersp(xspan.ColorB0, xspan.ColorB1, ifactor);
+                }
+                else
+                {
+                    u = InterpolateAttrLinear(xspan.TexcoordU0, xspan.TexcoordU1, i, xspan.XRecip, idiff);
+                    v = InterpolateAttrLinear(xspan.TexcoordV0, xspan.TexcoordV1, i, xspan.XRecip, idiff);
+
+                    vr = InterpolateAttrLinear(xspan.ColorR0, xspan.ColorR1, i, xspan.XRecip, idiff);
+                    vg = InterpolateAttrLinear(xspan.ColorG0, xspan.ColorG1, i, xspan.XRecip, idiff);
+                    vb = InterpolateAttrLinear(xspan.ColorB0, xspan.ColorB1, i, xspan.XRecip, idiff);
+                }
 #endif
 #ifdef WBuffer
+                int ifactor = CalcYFactorX(xspan, position.x);
                 z = InterpolateZWBuffer(xspan.Z0, xspan.Z1, ifactor);
-#endif
-                if ((xspan.Flags & XSpanSetup_Linear) == 0U)
+                if (!isLinear)
                 {
                     u = InterpolateAttrPersp(xspan.TexcoordU0, xspan.TexcoordU1, ifactor);
                     v = InterpolateAttrPersp(xspan.TexcoordV0, xspan.TexcoordV1, ifactor);
@@ -1184,6 +1222,7 @@ void main()
                     vg = InterpolateAttrLinear(xspan.ColorG0, xspan.ColorG1, i, xspan.XRecip, idiff);
                     vb = InterpolateAttrLinear(xspan.ColorB0, xspan.ColorB1, i, xspan.XRecip, idiff);
                 }
+#endif
             }
 
 #ifndef ShadowMask
@@ -1268,7 +1307,8 @@ void main()
                 color = r | (g << 8) | (b << 16) | (a << 24);
 
                 DepthTiles[tileOffset] = z;
-                AttrTiles[tileOffset] = attr;
+                if (needEdgeAttr && a == 31U)
+                    AttrTiles[tileOffset] = attr;
             }
 #else
             color = 0xFFFFFFFFU; // doesn't really matter as long as it's not 0
@@ -1352,11 +1392,10 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
             workIdx++;
 
             uint polygonIdx = fineIdx + (coarseBit + coarseOffset) * 32U;
+            uint polygonAttr = Polygons[polygonIdx].Attr;
 
             if (tileColor != 0U)
             {
-                uint polygonAttr = Polygons[polygonIdx].Attr;
-
                 bool isShadowMask = ((polygonAttr & 0x3F000030U) == 0x00000030U);
                 bool prevIsShadowMaskOld = prevIsShadowMask;
                 prevIsShadowMask = isShadowMask;
@@ -1364,7 +1403,6 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
                 bool equalDepthTest = (polygonAttr & (1U << 14)) != 0U;
 
                 uint tileDepth = DepthTiles[pixelindex];
-                uint tileAttr = AttrTiles[pixelindex];
 
                 uint dstattr = attr.x;
 
@@ -1415,7 +1453,8 @@ void ProcessCoarseMask(int linearTile, uint coarseMask, uint coarseOffset,
                     uint srcA = tileColor & 0x1F000000U;
                     if (srcA == 0x1F000000U)
                     {
-                        srcAttr |= tileAttr;
+                        if ((DispCnt & 0x30U) != 0U)
+                            srcAttr |= AttrTiles[pixelindex];
 
                         if (!writeSecondLayer)
                         {
@@ -1517,11 +1556,18 @@ void main()
 
     int resultOffset = int(gl_GlobalInvocationID.x) + int(gl_GlobalInvocationID.y) * ScreenWidth;
     ResultValue[ResultColorStart+uint(resultOffset)] = color.x;
-    ResultValue[ResultColorStart+uint(resultOffset)+uint(FramebufferStride)] = color.y;
-    ResultValue[ResultDepthStart+uint(resultOffset)] = depth.x;
-    ResultValue[ResultDepthStart+uint(resultOffset)+uint(FramebufferStride)] = depth.y;
-    ResultValue[ResultAttrStart+uint(resultOffset)] = attr.x;
-    ResultValue[ResultAttrStart+uint(resultOffset)+uint(FramebufferStride)] = attr.y;
+    bool needDepthAttr = (DispCnt & 0xB0U) != 0U; // AA (1<<4), EdgeMarking (1<<5), Fog (1<<7)
+    if (needDepthAttr)
+    {
+        ResultValue[ResultDepthStart+uint(resultOffset)] = depth.x;
+        ResultValue[ResultAttrStart+uint(resultOffset)] = attr.x;
+        if ((DispCnt & (1U<<4)) != 0U)
+        {
+            ResultValue[ResultColorStart+uint(resultOffset)+uint(FramebufferStride)] = color.y;
+            ResultValue[ResultDepthStart+uint(resultOffset)+uint(FramebufferStride)] = depth.y;
+            ResultValue[ResultAttrStart+uint(resultOffset)+uint(FramebufferStride)] = attr.y;
+        }
+    }
 }
 
 )";
@@ -1581,9 +1627,18 @@ void main()
     int srcX = int(gl_GlobalInvocationID.x);
     int resultOffset = int(srcX) + int(gl_GlobalInvocationID.y) * ScreenWidth;
 
-    uvec2 color = uvec2(ResultValue[resultOffset+int(ResultColorStart)], ResultValue[resultOffset+FramebufferStride+int(ResultColorStart)]);
-    uvec2 depth = uvec2(ResultValue[resultOffset+int(ResultDepthStart)], ResultValue[resultOffset+FramebufferStride+int(ResultDepthStart)]);
-    uvec2 attr = uvec2(ResultValue[resultOffset+int(ResultAttrStart)], ResultValue[resultOffset+FramebufferStride+int(ResultAttrStart)]);
+    uvec2 color = uvec2(ResultValue[resultOffset+int(ResultColorStart)], 0U);
+#if defined(AntiAliasing)
+    color.y = ResultValue[resultOffset+FramebufferStride+int(ResultColorStart)];
+#endif
+#if defined(EdgeMarking) || defined(Fog) || defined(AntiAliasing)
+    uvec2 depth = uvec2(ResultValue[resultOffset+int(ResultDepthStart)], 0U);
+    uvec2 attr = uvec2(ResultValue[resultOffset+int(ResultAttrStart)], 0U);
+#if defined(AntiAliasing)
+    depth.y = ResultValue[resultOffset+FramebufferStride+int(ResultDepthStart)];
+    attr.y = ResultValue[resultOffset+FramebufferStride+int(ResultAttrStart)];
+#endif
+#endif
 
 #ifdef EdgeMarking
     if ((attr.x & 0xFU) != 0U)

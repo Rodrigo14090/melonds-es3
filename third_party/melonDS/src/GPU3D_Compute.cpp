@@ -350,14 +350,14 @@ void ComputeRenderer3D::SetRenderSettings(int scale, bool highResolutionCoordina
     ScreenWidth = 256 * ScaleFactor;
     ScreenHeight = 192 * ScaleFactor;
 
-    //Starting at 4.5x we want to double TileSize every time scale doubles
-    TileScale = 2 * ScaleFactor / 9;
-    TileScale = GetMSBit(TileScale);
-    TileScale <<= 1;
-    TileScale += TileScale == 0;
-
-    std::printf("Scale: %d\n", ScaleFactor);
-    std::printf("TileScale: %d\n", TileScale);
+    // Use TileSize=16 for 2x..8x (exact divisors, 16x16=256 threads/WG = 16 Valhall warps,
+    // 4x fewer tiles/workgroups and far better DRAM coalescing on tile-based mobile GPUs).
+    if (ScaleFactor >= 9)
+        TileScale = 4;
+    else if (ScaleFactor >= 2)
+        TileScale = 2;
+    else
+        TileScale = 1;
 
     TileSize = std::min(8 * TileScale, 32);
     CoarseTileCountY = TileSize < 32 ? 4 : 6;
@@ -371,7 +371,8 @@ void ComputeRenderer3D::SetRenderSettings(int scale, bool highResolutionCoordina
 
     HiresCoordinates = highResolutionCoordinates;
 
-    MaxWorkTiles = TilesPerLine*TileLines*16;
+    // 24x overdraw budget per 16x16 tile (safe even on dense 2048-poly scenes, ~226 MiB @ 4x)
+    MaxWorkTiles = TilesPerLine*TileLines*(TileSize >= 16 ? 24 : 16);
 
     for (int i = 0; i < tilememoryLayer_Num; i++)
     {
@@ -988,12 +989,14 @@ void ComputeRenderer3D::RenderFrame()
     if (numYSpans > 0)
     {
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, YSpanSetupMemory);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(SpanSetupY)*MaxYSpanSetups, nullptr, GL_STREAM_DRAW);
         glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(SpanSetupY)*numYSpans, YSpanSetups);
 
         glBindBuffer(GL_TEXTURE_BUFFER, YSpanIndicesTextureMemory);
         glBufferSubData(GL_TEXTURE_BUFFER, 0, numSetupIndices*4*2, YSpanIndices.data());
 
         glBindBuffer(GL_SHADER_STORAGE_BUFFER, RenderPolygonMemory);
+        glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof(RenderPolygon)*2048, nullptr, GL_STREAM_DRAW);
         glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, GPU3D.RenderNumPolygons*sizeof(RenderPolygon), RenderPolygons);
         // we haven't accessed image data yet, so we don't need to invalidate anything
     }
@@ -1068,6 +1071,7 @@ void ComputeRenderer3D::RenderFrame()
     }
 
     glBindBuffer(GL_UNIFORM_BUFFER, MetaUniformMemory);
+    glBufferData(GL_UNIFORM_BUFFER, sizeof(MetaUniform), nullptr, GL_STREAM_DRAW);
     glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof(MetaUniform), &meta);
     glBindBufferBase(GL_UNIFORM_BUFFER, 0, MetaUniformMemory);
 
